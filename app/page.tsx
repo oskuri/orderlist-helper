@@ -10,10 +10,12 @@ const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 const supabase = (supabaseUrl && supabaseAnonKey) ? createClient(supabaseUrl, supabaseAnonKey) : null;
 
+const COLUMN_COUNT = 8;
+
 const createEmptyRows = (count: number) =>
   Array.from({ length: count }, () => ({
     id: crypto.randomUUID(),
-    values: Array(8).fill(""),
+    values: Array(COLUMN_COUNT).fill(""),
   }));
 
 export default function WelcomePage() {
