@@ -1736,4 +1736,359 @@ export default function EditorPage() {
                   <label className="text-xs font-bold text-slate-700">1. Excelからコピーした表を貼り付け</label>
                   {bulkPasteText && (
                     <button
-                      onClick={() =>
+                      onClick={() => setBulkPasteText("")}
+                      className="text-xs text-slate-500 hover:text-red-600 transition-colors"
+                    >
+                      入力をクリア
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={5}
+                  value={bulkPasteText}
+                  onChange={(e) => setBulkPasteText(e.target.value)}
+                  placeholder={"例:\n第1競技\t標準障害90\t2026/12/18\t【12/18(金)】第1競技 標準障害90\t第1競技 標準障害90\t#1_90\n第2競技\t標準障害100\t2026/12/18\t【12/18(金)】第2競技 標準障害100\t第2競技 標準障害100\t#2_100"}
+                  className="w-full border border-slate-300 rounded-lg p-2.5 text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              {/* 反映モード選択 */}
+              <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
+                <div className="text-xs font-bold text-slate-700">2. 反映方法の選択</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <label
+                    className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                      bulkApplyMode === "merge"
+                        ? "border-emerald-500 bg-emerald-50/60 text-emerald-950"
+                        : "border-slate-200 hover:bg-slate-50 text-slate-700"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="bulkApplyMode"
+                      checked={bulkApplyMode === "merge"}
+                      onChange={() => setBulkApplyMode("merge")}
+                      className="mt-0.5 accent-emerald-600"
+                    />
+                    <div>
+                      <div className="font-bold">既存データを保持して反映（推奨）</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        同じ短縮名のタブがあれば出番データを残したまま日程・正式名・並び順を更新します。未入力の空タブは自動整理されます。
+                      </div>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                      bulkApplyMode === "replace"
+                        ? "border-amber-500 bg-amber-50/60 text-amber-950"
+                        : "border-slate-200 hover:bg-slate-50 text-slate-700"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="bulkApplyMode"
+                      checked={bulkApplyMode === "replace"}
+                      onChange={() => setBulkApplyMode("replace")}
+                      className="mt-0.5 accent-amber-600"
+                    />
+                    <div>
+                      <div className="font-bold">すべて新規タブで置き換え</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        現在のタブをすべてリセットし、貼り付けた競技リストの空タブで最初から作り直します。
+                      </div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* プレビュー表示 */}
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                  <span className="text-xs font-bold text-slate-700">
+                    3. 認識プレビュー ({parsedBulkResult.items.length} 競技)
+                  </span>
+                  {parsedBulkResult.skippedCount > 0 && (
+                    <span className="text-[11px] font-semibold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-full">
+                      ※短縮名が空欄のため {parsedBulkResult.skippedCount} 行をスキップしました
+                    </span>
+                  )}
+                </div>
+
+                {parsedBulkResult.items.length === 0 ? (
+                  <div className="bg-white border border-dashed border-slate-300 rounded-lg py-8 text-center text-xs text-slate-400">
+                    上の入力欄にExcelの表を貼り付けると、ここに作成されるタブの一覧が表示されます。
+                  </div>
+                ) : (
+                  <div className="bg-white border border-slate-200 rounded-lg max-h-56 overflow-y-auto">
+                    <table className="w-full border-collapse text-xs text-left">
+                      <thead className="bg-slate-100 text-slate-600 sticky top-0 border-b border-slate-200">
+                        <tr>
+                          <th className="py-1.5 px-3 w-12">#</th>
+                          <th className="py-1.5 px-3 w-28">タブ名 (短縮名)</th>
+                          <th className="py-1.5 px-3 w-28">日付</th>
+                          <th className="py-1.5 px-3">表上部の正式表示名</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {parsedBulkResult.items.map((item, idx) => (
+                          <tr key={`${item.shortName}-${idx}`} className="border-b border-slate-100 last:border-none">
+                            <td className="py-1.5 px-3 text-slate-400 font-mono">{idx + 1}</td>
+                            <td className="py-1.5 px-3 font-bold text-emerald-800">{item.shortName}</td>
+                            <td className="py-1.5 px-3 text-slate-600">
+                              {item.date ? formatDateLabel(item.date) : <span className="text-slate-300">-</span>}
+                            </td>
+                            <td className="py-1.5 px-3 text-slate-700">
+                              {item.entryDisplayName || item.fullName || <span className="text-slate-400">{item.shortName}</span>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-white border-t border-slate-200 flex justify-end gap-2 shrink-0">
+              <button
+                onClick={() => setIsBulkSetupOpen(false)}
+                className="px-4 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors"
+              >
+                キャンセル
+              </button>
+              <button
+                onClick={handleApplyBulkCompetitions}
+                disabled={parsedBulkResult.items.length === 0}
+                className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition-colors shadow-sm"
+              >
+                {parsedBulkResult.items.length} 競技のタブを反映する
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* パスワード入力モーダル */}
+      {isAuthModalOpen && (
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full p-6 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-bold flex items-center gap-2 text-slate-800">
+                <Lock size={18} className="text-slate-600" /> 編集モードへ切替
+              </h3>
+              <button onClick={() => setIsAuthModalOpen(false)} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
+            </div>
+            <p className="text-sm text-slate-600 mb-4">この大会の編集パスワードを入力してください。</p>
+            <input type="password" placeholder="パスワード" value={inputPassword} onChange={(e) => setInputPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleAuthSubmit()} className={`w-full border rounded-lg px-3 py-2 mb-2 focus:outline-none focus:ring-2 ${authError ? "border-red-500 focus:ring-red-500" : "border-slate-300 focus:ring-emerald-500"}`} />
+            {authError && <p className="text-red-500 text-xs mb-4">パスワードが間違っています。</p>}
+            <button onClick={handleAuthSubmit} className="w-full mt-4 bg-slate-800 hover:bg-slate-900 text-white font-bold py-2.5 rounded-lg transition-colors">ロックを解除する</button>
+          </div>
+        </div>
+      )}
+
+      {/* 分析モーダル */}
+      {isAnalyzerOpen && (
+        <div className="fixed inset-0 z-[110] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full max-h-[85vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Clock size={18} className="text-amber-400" />
+                <h3 className="text-base font-bold">出番間隔・複数エントリー分析</h3>
+              </div>
+              <button onClick={() => setIsAnalyzerOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
+                <X size={18} />
+              </button>
+            </div>
+
+            {isEditable && (
+              <div className="bg-amber-50/80 px-5 py-2.5 border-b border-amber-200/60 flex items-center justify-between text-xs text-amber-900 shrink-0">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal size={14} className="text-amber-700 shrink-0" />
+                  <span className="font-semibold">連投・近接判定の間隔閾値:</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={minIntervalThreshold}
+                    onChange={(e) => setMinIntervalThreshold(Number(e.target.value))}
+                    className="bg-white border border-amber-300 rounded px-2 py-1 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
+                  >
+                    <option value={2}>2 出番以下（直後）</option>
+                    <option value={3}>3 出番以下</option>
+                    <option value={5}>5 出番以下（標準）</option>
+                    <option value={8}>8 出番以下</option>
+                    <option value={10}>10 出番以下</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
+              {tournamentAnalytics.length === 0 ? (
+                <div className="text-center py-12 text-slate-400 text-sm flex flex-col items-center gap-2">
+                  <CheckCircle2 size={32} className="text-emerald-500 opacity-60" />
+                  <span>複数回エントリーされている選手・馬匹はありません。</span>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="text-xs text-slate-600 font-medium px-1">
+                    全競技（全タブ）を通して2回以上エントリーされている選手および馬匹の一覧です。
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {tournamentAnalytics.map((item, idx) => (
+                      <div key={idx} className="bg-white border border-slate-200 rounded-lg p-3 shadow-sm hover:border-amber-300 transition-colors">
+                        <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
+                          <div className="flex items-center gap-1.5 font-bold text-sm text-slate-800">
+                            <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${item.type === "rider" ? "bg-sky-100 text-sky-800" : "bg-emerald-100 text-emerald-800"}`}>
+                              {item.type === "rider" ? "選手" : "馬匹"}
+                            </span>
+                            <span>{item.name}</span>
+                          </div>
+                          <span className="text-xs bg-amber-100 text-amber-900 px-2 py-0.5 rounded-full font-bold">
+                            計 {item.totalEntries} 出番
+                          </span>
+                        </div>
+                        <div className="space-y-1 text-xs">
+                          {item.entries.map((entry, eIdx) => (
+                            <div key={eIdx} className="flex items-center justify-between gap-2 bg-slate-50 px-2.5 py-1 rounded text-slate-600">
+                              <span className="font-semibold text-slate-700 truncate" title={entry.tabFormalName || entry.tabName}>
+                                {entry.tabFormalName ? `${entry.tabName} (${entry.tabFormalName})` : entry.tabName}
+                              </span>
+                              <span className="font-mono bg-white border border-slate-200 px-1.5 py-0.5 rounded text-[11px] shrink-0">
+                                出番 #{entry.order}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-2.5 bg-white border-t border-slate-200 flex justify-between items-center text-xs text-slate-500 shrink-0">
+              <span>💡 同じ競技内での重複出番はメイン画面上で自動的に色分け表示されます。</span>
+              <button onClick={() => setIsAnalyzerOpen(false)} className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-medium transition-colors">閉じる</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 全体検索モーダル */}
+      {isSearchModalOpen && (
+        <div className="fixed inset-0 z-[100] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <div className="bg-white rounded-xl shadow-2xl max-w-6xl w-full max-h-[85vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Search size={18} className="text-emerald-400" />
+                <h3 className="text-base font-bold">検索結果一覧</h3>
+                <span className="text-xs bg-slate-700 text-slate-200 px-2 py-0.5 rounded-full ml-2">
+                  キーワード: 「<span className="text-emerald-300 font-semibold">{searchQuery}</span>」 ({searchResults.length}件該当)
+                </span>
+              </div>
+              <button onClick={() => setIsSearchModalOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
+              {searchResults.length === 0 ? (
+                <div className="text-center py-12 text-slate-400 text-sm">該当するデータが見つかりませんでした。</div>
+              ) : (
+                <div className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-x-auto">
+                  <table className="w-full border-collapse text-xs text-left">
+                    <thead className="bg-slate-100 text-slate-700 border-b border-slate-200 font-semibold">
+                      <tr>
+                        <th className="py-2 px-3 border-r border-slate-200 bg-slate-200/60 w-32">対象競技 (タブ)</th>
+                        {COLUMNS.map((col, idx) => (
+                          <th key={idx} className="py-2 px-2.5 border-r border-slate-200 last:border-r-0">{col.name}</th>
+                        ))}
+                        <th className="py-2 px-3 text-center w-24">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {searchResults.map((result, idx) => {
+                        const rowCopyStr = result.row.values.join("\t");
+                        return (
+                          <tr
+                            key={`${result.tabId}-${result.rowIndex}-${idx}`}
+                            onContextMenu={(e) => handleContextMenu(e, result.rowIndex, rowCopyStr)}
+                            className="border-b border-slate-100 hover:bg-emerald-50/50 transition-colors group"
+                          >
+                            <td className="py-2 px-3 font-semibold text-emerald-900 bg-slate-50 border-r border-slate-200 group-hover:bg-emerald-100/40">
+                              {result.tabName}
+                            </td>
+                            {result.row.values.map((val, cIdx) => (
+                              <td key={cIdx} className="py-2 px-2.5 border-r border-slate-100 last:border-r-0 text-slate-700">
+                                <HighlightMatch text={val} query={searchQuery} />
+                              </td>
+                            ))}
+                            <td className="py-1.5 px-2 text-center">
+                              <button
+                                onClick={() => handleJumpToTab(result.tabId)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-medium text-[11px] transition-colors shadow-sm"
+                              >
+                                <ExternalLink size={12} /> 移動
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between text-xs text-slate-500 shrink-0">
+              <div>💡 検索結果の行を右クリックすると、その行のデータをコピーできます。</div>
+              <button onClick={() => setIsSearchModalOpen(false)} className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-medium transition-colors">閉じる</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* カスタム モーダル */}
+      {modal.isOpen && (
+        <div className="fixed inset-0 z-[200] bg-slate-900/40 flex items-center justify-center p-4 backdrop-blur-sm transition-opacity">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-4">
+              <div className="flex items-center gap-2.5 mb-3">
+                {modal.type === "confirm" ? (
+                  <AlertTriangle className="text-amber-500 shrink-0" size={22} />
+                ) : (
+                  <Info className="text-emerald-500 shrink-0" size={22} />
+                )}
+                <h3 className="text-base font-bold text-slate-800">{modal.title}</h3>
+              </div>
+              <p className="text-slate-600 text-xs sm:text-sm whitespace-pre-wrap leading-relaxed">
+                {modal.message}
+              </p>
+            </div>
+            <div className="bg-slate-50 px-5 py-3 flex justify-end gap-2 border-t border-slate-100">
+              {modal.type === "confirm" && (
+                <button 
+                  onClick={closeModal} 
+                  className="px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-600 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
+                >
+                  キャンセル
+                </button>
+              )}
+              <button 
+                onClick={() => {
+                  if (modal.onConfirm) modal.onConfirm();
+                  closeModal();
+                }} 
+                className={`px-3 py-1.5 text-xs sm:text-sm font-medium text-white rounded-lg transition-colors shadow-sm ${modal.type === "confirm" ? modal.confirmColor : "bg-emerald-600 hover:bg-emerald-700"}`}
+              >
+                {modal.type === "confirm" ? modal.confirmLabel : "OK"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
