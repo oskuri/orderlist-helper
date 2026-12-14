@@ -8,7 +8,7 @@ import {
   Plus, Download, Upload, Trash2, GripVertical, ListOrdered, Copy, Check, 
   ArrowUpToLine, Eraser, ChevronLeft, ChevronRight, AlertTriangle, Info, Search, 
   ExternalLink, X, Clock, FileSpreadsheet, SlidersHorizontal, CheckCircle2,
-  Share2, Cloud, CloudOff, RefreshCw, Lock, Unlock
+  Share2, Cloud, CloudOff, RefreshCw, Lock, Unlock, Calendar, Layers, Pencil
 } from "lucide-react";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
@@ -52,8 +52,22 @@ const COLOR_PALETTE = [
 ];
 
 type RowData = { id: string; values: string[] };
-type TabData = { id: string; name: string; rows: RowData[] };
+type TabData = {
+  id: string;
+  name: string;              // 短縮名（タブ表示名: 例 "#1_90"）
+  date?: string;             // 日付（例 "2026/12/18"）
+  fullName?: string;         // 競技名（例 "第1競技 標準障害90"）
+  entryDisplayName?: string; // エントリー表示名（例 "【12/18(金)】第1競技 標準障害90"）
+  rows: RowData[];
+};
 type SearchResult = { tabId: string; tabName: string; rowIndex: number; row: RowData };
+
+type ParsedCompetition = {
+  shortName: string;
+  date: string;
+  fullName: string;
+  entryDisplayName: string;
+};
 
 type IntervalWarning = {
   riderWarning?: { minGap: number; targetName: string };
@@ -87,6 +101,134 @@ const normalizeTabs = (rawTabs: TabData[] | undefined): TabData[] => {
   }));
 };
 
+// 日付文字列の正規化（例: "2026-12-8" -> "2026/12/08"）
+const normalizeDateStr = (raw: string): string => {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  const ymd = trimmed.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  if (ymd) {
+    const [, y, m, d] = ymd;
+    return `${y}/${m.padStart(2, "0")}/${d.padStart(2, "0")}`;
+  }
+  return trimmed;
+};
+
+// 日付フィルターボタン用の表示フォーマット（例: "2026/12/18" -> "12/18(金)"）
+const formatDateLabel = (dateStr: string): string => {
+  const m = dateStr.match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+  if (m) {
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const dt = new Date(year, month - 1, day);
+    const dow = ["日", "月", "火", "水", "木", "金", "土"][dt.getDay()];
+    return `${month}/${day}(${dow})`;
+  }
+  return dateStr;
+};
+
+// ExcelのTSV貼り付けテキストから競技設定リストを解析する
+const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; skippedCount: number } => {
+  if (!text.trim()) return { items: [], skippedCount: 0 };
+
+  const rawLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const rows = rawLines
+    .map((line) => line.split("\t").map((cell) => cell.trim()))
+    .filter((cols) => cols.some((c) => c !== ""));
+
+  if (rows.length === 0) return { items: [], skippedCount: 0 };
+
+  let startIdx = 0;
+  let dateIdx = -1;
+  let entryIdx = -1;
+  let nameIdx = -1;
+  let shortIdx = -1;
+
+  // 1行目が見出し行かどうか判定
+  const firstRow = rows[0];
+  const hasHeader = firstRow.some((cell) =>
+    ["短縮名", "競技名", "エントリー表示名", "日付"].includes(cell)
+  );
+
+  if (hasHeader) {
+    startIdx = 1;
+    dateIdx = firstRow.findIndex((c) => c === "日付" || c.includes("日付"));
+    entryIdx = firstRow.findIndex((c) => c.includes("エントリー表示名"));
+    nameIdx = firstRow.findIndex((c) => c === "競技名");
+    shortIdx = firstRow.findIndex((c) => c.includes("短縮名"));
+
+    // 「短縮名」1列のみの見出しだった場合などのフォールバック
+    if (shortIdx === -1) {
+      shortIdx = firstRow.length - 1;
+    }
+  } else {
+    // 見出し行なしでコピーされた場合の列位置自動推定
+    const dateRegex = /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$|^\d{1,2}[\/\-]\d{1,2}(\([月火水木金土日]\))?$/;
+    const sampleRow = rows.find((r) => r.some((c) => dateRegex.test(c))) || rows[0];
+    const detectedDateCol = sampleRow.findIndex((c) => dateRegex.test(c));
+
+    if (detectedDateCol !== -1) {
+      dateIdx = detectedDateCol;
+      if (sampleRow.length >= detectedDateCol + 4) {
+        // [..., 日付, エントリー表示名, 競技名, 短縮名, ...] の標準構成
+        entryIdx = detectedDateCol + 1;
+        nameIdx = detectedDateCol + 2;
+        shortIdx = detectedDateCol + 3;
+      } else if (sampleRow.length === detectedDateCol + 3) {
+        nameIdx = detectedDateCol + 1;
+        shortIdx = detectedDateCol + 2;
+      } else if (sampleRow.length === detectedDateCol + 2) {
+        shortIdx = detectedDateCol + 1;
+      } else {
+        shortIdx = sampleRow.length - 1;
+      }
+    } else if (sampleRow.length === 1) {
+      shortIdx = 0;
+    } else if (sampleRow.length >= 6) {
+      dateIdx = 2;
+      entryIdx = 3;
+      nameIdx = 4;
+      shortIdx = 5;
+    } else {
+      shortIdx = sampleRow.length - 1;
+      if (sampleRow.length >= 2) nameIdx = sampleRow.length - 2;
+    }
+  }
+
+  const items: ParsedCompetition[] = [];
+  let skippedCount = 0;
+
+  for (let i = startIdx; i < rows.length; i++) {
+    const cols = rows[i];
+    const shortName = shortIdx >= 0 && shortIdx < cols.length ? cols[shortIdx] : "";
+    if (!shortName) {
+      skippedCount++;
+      continue;
+    }
+    const rawDate = dateIdx >= 0 && dateIdx < cols.length ? cols[dateIdx] : "";
+    const entryDisplayName = entryIdx >= 0 && entryIdx < cols.length ? cols[entryIdx] : "";
+    const fullName = nameIdx >= 0 && nameIdx < cols.length ? cols[nameIdx] : "";
+
+    items.push({
+      shortName,
+      date: normalizeDateStr(rawDate),
+      fullName,
+      entryDisplayName,
+    });
+  }
+
+  return { items, skippedCount };
+};
+
+// タブの文字幅に応じたコンパクトなinput幅計算
+const calcTabInputWidthCh = (name: string): number => {
+  const charUnits = [...(name || "")].reduce(
+    (acc, ch) => acc + (ch.charCodeAt(0) > 255 ? 1.85 : 1.05),
+    0
+  );
+  return Math.min(22, Math.max(5, Math.ceil(charUnits + 1)));
+};
+
 const HighlightMatch = ({ text, query }: { text: string; query: string }) => {
   if (!query) return <>{text}</>;
   const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -110,15 +252,18 @@ const HighlightMatch = ({ text, query }: { text: string; query: string }) => {
 const SortableTab = ({ tab, isActive, isEditable, onSelect, onUpdateName, onDelete }: any) => {
   const { attributes, listeners, setNodeRef, transform, transition } = useSortable({ id: tab.id });
   const style = { transform: CSS.Transform.toString(transform), transition };
+  const tooltipText = tab.entryDisplayName || tab.fullName || tab.name;
+  const widthCh = calcTabInputWidthCh(tab.name);
 
   return (
     <div
       ref={setNodeRef}
       style={style}
+      title={tooltipText}
       {...(isEditable ? attributes : {})}
       {...(isEditable ? listeners : {})}
       onClick={() => onSelect(tab.id)}
-      className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg transition-all ${isEditable ? 'cursor-grab' : 'cursor-pointer'} ${
+      className={`shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-t-lg transition-all ${isEditable ? 'cursor-grab' : 'cursor-pointer'} ${
         isActive 
           ? "bg-white shadow-[0_-2px_8px_rgba(0,0,0,0.05)] border-t-2 border-emerald-500 relative z-10" 
           : "bg-slate-200 hover:bg-slate-300 text-slate-500"
@@ -127,6 +272,7 @@ const SortableTab = ({ tab, isActive, isEditable, onSelect, onUpdateName, onDele
       <input
         type="text"
         value={tab.name}
+        style={{ width: `${widthCh}ch` }}
         onChange={(e) => onUpdateName(tab.id, e.target.value)}
         readOnly={!isEditable}
         onPointerDown={(e) => {
@@ -136,7 +282,7 @@ const SortableTab = ({ tab, isActive, isEditable, onSelect, onUpdateName, onDele
           onSelect(tab.id);
           if (isEditable) e.stopPropagation();
         }}
-        className={`bg-transparent outline-none font-semibold w-20 text-xs sm:text-sm ${
+        className={`bg-transparent outline-none font-semibold text-xs sm:text-sm ${
           isActive ? "text-emerald-900" : "text-slate-600"
         } ${isEditable ? 'cursor-text' : 'cursor-pointer'}`}
       />
@@ -147,7 +293,7 @@ const SortableTab = ({ tab, isActive, isEditable, onSelect, onUpdateName, onDele
           className="text-slate-400 hover:text-red-500 transition-colors p-0.5"
           title="タブを削除"
         >
-          <Trash2 size={13} />
+          <Trash2 size={12} />
         </button>
       )}
     </div>
@@ -357,6 +503,13 @@ export default function EditorPage() {
   const [isShareCopied, setIsShareCopied] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error" | "offline">("saved");
 
+  // 日付フィルター＆競技一括設定・個別メタ編集ステート
+  const [selectedDateFilter, setSelectedDateFilter] = useState<string>("ALL");
+  const [isBulkSetupOpen, setIsBulkSetupOpen] = useState<boolean>(false);
+  const [bulkPasteText, setBulkPasteText] = useState<string>("");
+  const [bulkApplyMode, setBulkApplyMode] = useState<"merge" | "replace">("merge");
+  const [isEditingTabMeta, setIsEditingTabMeta] = useState<boolean>(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const tabContainerRef = useRef<HTMLDivElement>(null);
   const tableBodyRef = useRef<HTMLTableSectionElement>(null);
@@ -534,7 +687,7 @@ export default function EditorPage() {
     localStorage.setItem("equestrian-data-v3", JSON.stringify({ tabs, activeTabId, tournamentName, minIntervalThreshold }));
   }, [tabs, activeTabId, tournamentName, minIntervalThreshold, isLoaded]);
 
-  // 3-B. Supabaseオートセーブ処理（タブ切り替えだけではDB保存を走らせない）
+  // 3-B. Supabaseオートセーブ処理（タブ切り替え・日付フィルター変更だけではDB保存を走らせない）
   useEffect(() => {
     if (!isLoaded || !isEditable || isRemoteUpdateRef.current || !supabase || !tournamentId) return;
 
@@ -579,6 +732,62 @@ export default function EditorPage() {
     return () => window.removeEventListener("click", handleClickOutside);
   }, []);
 
+  // 日付一覧とフィルター済みタブの算出
+  const availableDates = useMemo(() => {
+    const set = new Set<string>();
+    tabs.forEach((t) => {
+      if (t.date && t.date.trim() !== "") set.add(t.date.trim());
+    });
+    return Array.from(set).sort();
+  }, [tabs]);
+
+  const datelessTabCount = useMemo(() => {
+    return tabs.filter((t) => !t.date || t.date.trim() === "").length;
+  }, [tabs]);
+
+  const visibleTabs = useMemo(() => {
+    if (selectedDateFilter === "ALL") return tabs;
+    if (selectedDateFilter === "UNSET") return tabs.filter((t) => !t.date || t.date.trim() === "");
+    return tabs.filter((t) => (t.date || "").trim() === selectedDateFilter);
+  }, [tabs, selectedDateFilter]);
+
+  // 選択中の日付フィルターに該当するタブがなくなった場合は「すべて」に戻す
+  useEffect(() => {
+    if (selectedDateFilter === "ALL") return;
+    if (selectedDateFilter === "UNSET" && datelessTabCount === 0) {
+      setSelectedDateFilter("ALL");
+      return;
+    }
+    if (selectedDateFilter !== "UNSET" && !availableDates.includes(selectedDateFilter)) {
+      setSelectedDateFilter("ALL");
+    }
+  }, [availableDates, datelessTabCount, selectedDateFilter]);
+
+  // activeTabId が万が一どのタブにも一致しない場合のフォールバック
+  useEffect(() => {
+    if (isLoaded && tabs.length > 0 && !tabs.some((t) => t.id === activeTabId)) {
+      setActiveTabId(tabs[0].id);
+    }
+  }, [isLoaded, tabs, activeTabId]);
+
+  // タブ切り替え時に個別メタ編集パネルを閉じる
+  useEffect(() => {
+    setIsEditingTabMeta(false);
+  }, [activeTabId]);
+
+  // 一括設定モーダル用のリアルタイム解析結果
+  const parsedBulkResult = useMemo(() => parseBulkCompetitionsTSV(bulkPasteText), [bulkPasteText]);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId);
+
+  // 現在開いている競技の有効エントリー数（選手名または馬名が入力されている行数）
+  const activeTabEntryCount = useMemo(() => {
+    if (!activeTab) return 0;
+    return activeTab.rows.filter(
+      (r) => (r.values[2] || "").trim() !== "" || (r.values[4] || "").trim() !== ""
+    ).length;
+  }, [activeTab]);
+
   // 認証関連ハンドラー
   const handleAuthSubmit = () => {
     if (inputPassword === savedPassword) {
@@ -594,6 +803,7 @@ export default function EditorPage() {
   const handleToggleMode = () => {
     if (isEditable) {
       setIsEditable(false);
+      setIsEditingTabMeta(false);
       sessionStorage.removeItem(`eq_auth_${tournamentId}`);
     } else {
       if (!savedPassword) setIsEditable(true);
@@ -611,8 +821,6 @@ export default function EditorPage() {
     setModal({ isOpen: true, title, message, type: "confirm", confirmLabel, confirmColor, onConfirm });
   };
 
-  const activeTab = tabs.find((t) => t.id === activeTabId);
-
   const copyShareUrl = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
@@ -623,9 +831,33 @@ export default function EditorPage() {
     }
   };
 
+  // 日付フィルター切り替え（表示外になる場合はその日の先頭タブへ自動移動）
+  const handleSelectDateFilter = (filterValue: string) => {
+    setSelectedDateFilter(filterValue);
+    let nextVisible = tabs;
+    if (filterValue === "UNSET") {
+      nextVisible = tabs.filter((t) => !t.date || t.date.trim() === "");
+    } else if (filterValue !== "ALL") {
+      nextVisible = tabs.filter((t) => (t.date || "").trim() === filterValue);
+    }
+    if (nextVisible.length > 0 && !nextVisible.some((t) => t.id === activeTabId)) {
+      setActiveTabId(nextVisible[0].id);
+      if (tabContainerRef.current) tabContainerRef.current.scrollLeft = 0;
+    }
+  };
+
   const addTab = () => {
     if (!isEditable) return;
-    const newTab = { id: crypto.randomUUID(), name: `新競技 ${tabs.length + 1}`, rows: createEmptyRows(100) };
+    const assignedDate =
+      selectedDateFilter !== "ALL" && selectedDateFilter !== "UNSET"
+        ? selectedDateFilter
+        : undefined;
+    const newTab: TabData = {
+      id: crypto.randomUUID(),
+      name: `新競技 ${tabs.length + 1}`,
+      date: assignedDate,
+      rows: createEmptyRows(100),
+    };
     setTabs([...tabs, newTab]);
     setActiveTabId(newTab.id);
     setTimeout(() => scrollTabs("right"), 100);
@@ -634,6 +866,91 @@ export default function EditorPage() {
   const updateTabName = (id: string, name: string) => {
     if (!isEditable) return;
     setTabs(tabs.map((t) => (t.id === id ? { ...t, name } : t)));
+  };
+
+  const updateActiveTabMeta = (fields: Partial<Pick<TabData, "date" | "fullName" | "entryDisplayName">>) => {
+    if (!isEditable || !activeTab) return;
+    setTabs(tabs.map((t) => (t.id === activeTabId ? { ...t, ...fields } : t)));
+  };
+
+  // 競技一括設定の反映処理
+  const handleApplyBulkCompetitions = () => {
+    if (!isEditable || parsedBulkResult.items.length === 0) return;
+
+    const executeApply = () => {
+      if (bulkApplyMode === "replace") {
+        const newTabs: TabData[] = parsedBulkResult.items.map((item) => ({
+          id: crypto.randomUUID(),
+          name: item.shortName,
+          date: item.date || undefined,
+          fullName: item.fullName || undefined,
+          entryDisplayName: item.entryDisplayName || undefined,
+          rows: createEmptyRows(100),
+        }));
+        setTabs(newTabs);
+        setSelectedDateFilter("ALL");
+        setActiveTabId(newTabs[0].id);
+      } else {
+        // マージモード：同名の既存タブがあれば出番データを維持して順序・メタ情報を更新
+        const usedIds = new Set<string>();
+        const mergedFromPaste: TabData[] = parsedBulkResult.items.map((item) => {
+          const existing = tabs.find(
+            (t) => !usedIds.has(t.id) && t.name.trim() === item.shortName.trim()
+          );
+          if (existing) {
+            usedIds.add(existing.id);
+            return {
+              ...existing,
+              name: item.shortName,
+              date: item.date || existing.date,
+              fullName: item.fullName || existing.fullName,
+              entryDisplayName: item.entryDisplayName || existing.entryDisplayName,
+            };
+          }
+          return {
+            id: crypto.randomUUID(),
+            name: item.shortName,
+            date: item.date || undefined,
+            fullName: item.fullName || undefined,
+            entryDisplayName: item.entryDisplayName || undefined,
+            rows: createEmptyRows(100),
+          };
+        });
+
+        // 貼り付けリストに含まれなかった既存タブのうち、すでに出番データが入っているタブは末尾に保護して残す
+        const remainingWithData = tabs.filter((t) => {
+          if (usedIds.has(t.id)) return false;
+          const hasAnyCellData = t.rows.some((r) => r.values.some((v) => (v || "").trim() !== ""));
+          return hasAnyCellData;
+        });
+
+        const nextTabs = [...mergedFromPaste, ...remainingWithData];
+        setTabs(nextTabs);
+        setSelectedDateFilter("ALL");
+        if (!nextTabs.some((t) => t.id === activeTabId)) {
+          setActiveTabId(nextTabs[0].id);
+        }
+      }
+
+      setIsBulkSetupOpen(false);
+      setBulkPasteText("");
+    };
+
+    const existingHasData = tabs.some((t) =>
+      t.rows.some((r) => r.values.some((v) => (v || "").trim() !== ""))
+    );
+
+    if (bulkApplyMode === "replace" && existingHasData) {
+      showConfirm(
+        "すべて新規タブで置き換え確認",
+        "現在入力されている出番データがすべて消去され、貼り付けた競技リストで新しく作り直されます。\n本当によろしいですか？",
+        "置き換える",
+        "bg-red-600 hover:bg-red-700",
+        executeApply
+      );
+    } else {
+      executeApply();
+    }
   };
 
   const requestDeleteTab = (id: string, name: string) => {
@@ -649,7 +966,10 @@ export default function EditorPage() {
       () => {
         const newTabs = tabs.filter((t) => t.id !== id);
         setTabs(newTabs);
-        if (activeTabId === id) setActiveTabId(newTabs[0].id);
+        if (activeTabId === id) {
+          const remainingVisible = visibleTabs.filter((t) => t.id !== id);
+          setActiveTabId(remainingVisible[0]?.id || newTabs[0].id);
+        }
       }
     );
   };
@@ -664,12 +984,15 @@ export default function EditorPage() {
   };
 
   const exportCSV = () => {
-    let csvContent = "\uFEFF競技名,OP,出番,選手名,会員番号,馬名,登録番号,所属,備考\n";
+    let csvContent = "\uFEFF競技名(短縮),正式競技名,日付,OP,出番,選手名,会員番号,馬名,登録番号,所属,備考\n";
     tabs.forEach((tab) => {
       tab.rows.forEach((row) => {
         const hasData = row.values.some((v) => v.trim() !== "");
         if (hasData) {
-          const rowStr = [tab.name, ...row.values].map((v) => `"${(v || "").replace(/"/g, '""')}"`).join(",");
+          const formal = tab.entryDisplayName || tab.fullName || tab.name;
+          const rowStr = [tab.name, formal, tab.date || "", ...row.values]
+            .map((v) => `"${(v || "").replace(/"/g, '""')}"`)
+            .join(",");
           csvContent += rowStr + "\n";
         }
       });
@@ -695,6 +1018,7 @@ export default function EditorPage() {
         const parsed = JSON.parse(event.target?.result as string);
         const normalized = normalizeTabs(parsed.tabs);
         setTabs(normalized);
+        setSelectedDateFilter("ALL");
         setActiveTabId(parsed.activeTabId || (normalized[0]?.id || ""));
         setTournamentName(parsed.tournamentName || "");
       } catch (err) {
@@ -714,6 +1038,7 @@ export default function EditorPage() {
       () => {
         const initialTab = { id: crypto.randomUUID(), name: "第1競技", rows: createEmptyRows(100) };
         setTabs([initialTab]);
+        setSelectedDateFilter("ALL");
         setActiveTabId(initialTab.id);
         setTournamentName("");
       }
@@ -981,25 +1306,26 @@ export default function EditorPage() {
       }
     });
 
-    const analyticsMap: Record<string, { type: "rider" | "horse"; name: string; totalEntries: number; entries: { tabName: string; order: string; index: number }[] }> = {};
+    const analyticsMap: Record<string, { type: "rider" | "horse"; name: string; totalEntries: number; entries: { tabName: string; tabFormalName?: string; order: string; index: number }[] }> = {};
 
     tabs.forEach((tab) => {
       tab.rows.forEach((row, rowIdx) => {
         const rider = (row.values[2] || "").trim();
         const horse = (row.values[4] || "").trim();
         const orderVal = (row.values[1] || "").trim() || `${rowIdx + 1}`;
+        const formal = tab.entryDisplayName || tab.fullName;
 
         if (rider) {
           const key = `rider_${rider}`;
           if (!analyticsMap[key]) analyticsMap[key] = { type: "rider", name: rider, totalEntries: 0, entries: [] };
           analyticsMap[key].totalEntries++;
-          analyticsMap[key].entries.push({ tabName: tab.name, order: orderVal, index: rowIdx });
+          analyticsMap[key].entries.push({ tabName: tab.name, tabFormalName: formal, order: orderVal, index: rowIdx });
         }
         if (horse) {
           const key = `horse_${horse}`;
           if (!analyticsMap[key]) analyticsMap[key] = { type: "horse", name: horse, totalEntries: 0, entries: [] };
           analyticsMap[key].totalEntries++;
-          analyticsMap[key].entries.push({ tabName: tab.name, order: orderVal, index: rowIdx });
+          analyticsMap[key].entries.push({ tabName: tab.name, tabFormalName: formal, order: orderVal, index: rowIdx });
         }
       });
     });
@@ -1058,11 +1384,22 @@ export default function EditorPage() {
   };
 
   const handleJumpToTab = (tabId: string) => {
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (targetTab && selectedDateFilter !== "ALL") {
+      const targetDate = (targetTab.date || "").trim();
+      if (selectedDateFilter === "UNSET" && targetDate !== "") {
+        setSelectedDateFilter(targetDate);
+      } else if (selectedDateFilter !== "UNSET" && targetDate !== selectedDateFilter) {
+        setSelectedDateFilter(targetDate || "ALL");
+      }
+    }
     setActiveTabId(tabId);
     setIsSearchModalOpen(false);
   };
 
   if (!isLoaded || !activeTab) return null;
+
+  const activeFormalTitle = activeTab.entryDisplayName || activeTab.fullName || "";
 
   return (
     <div className="h-screen bg-slate-100 p-2 sm:p-3 font-sans text-slate-800 flex flex-col overflow-hidden">
@@ -1159,15 +1496,64 @@ export default function EditorPage() {
           </div>
         </div>
 
+        {/* 日付（日程）ごとのタブ絞り込みバー */}
+        {availableDates.length > 0 && (
+          <div className="flex items-center gap-1.5 px-1.5 mb-1.5 overflow-x-auto shrink-0">
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 shrink-0 mr-0.5">
+              <Calendar size={12} className="text-emerald-600" />
+              日程絞り込み:
+            </span>
+            <button
+              onClick={() => handleSelectDateFilter("ALL")}
+              className={`shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold transition-all ${
+                selectedDateFilter === "ALL"
+                  ? "bg-emerald-600 text-white shadow-sm"
+                  : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50"
+              }`}
+            >
+              すべて ({tabs.length})
+            </button>
+            {availableDates.map((dt) => {
+              const count = tabs.filter((t) => (t.date || "").trim() === dt).length;
+              const isSelected = selectedDateFilter === dt;
+              return (
+                <button
+                  key={dt}
+                  onClick={() => handleSelectDateFilter(dt)}
+                  className={`shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold transition-all ${
+                    isSelected
+                      ? "bg-emerald-600 text-white shadow-sm"
+                      : "bg-white text-slate-600 border border-slate-200 hover:bg-emerald-50 hover:border-emerald-200"
+                  }`}
+                >
+                  {formatDateLabel(dt)} ({count})
+                </button>
+              );
+            })}
+            {datelessTabCount > 0 && (
+              <button
+                onClick={() => handleSelectDateFilter("UNSET")}
+                className={`shrink-0 px-2.5 py-0.5 rounded-full text-xs font-semibold transition-all ${
+                  selectedDateFilter === "UNSET"
+                    ? "bg-slate-700 text-white shadow-sm"
+                    : "bg-white text-slate-500 border border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                日付未設定 ({datelessTabCount})
+              </button>
+            )}
+          </div>
+        )}
+
         {/* タブ領域とアクションボタン */}
-        <div className="flex justify-between items-end px-1 mb-0 shrink-0 mt-1">
+        <div className="flex justify-between items-end px-1 mb-0 shrink-0">
           <div className="flex items-center mr-3 min-w-0" style={{ flex: "1 1 auto" }}>
             <button onClick={() => scrollTabs("left")} className="p-1 mb-0.5 bg-slate-200 text-slate-500 hover:text-emerald-600 hover:bg-slate-300 rounded-l-md transition-colors shrink-0"><ChevronLeft size={14} /></button>
             <div ref={tabContainerRef} className="flex overflow-x-auto overflow-y-hidden scroll-smooth" style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}>
               <div className="flex gap-1 px-1">
                 <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleTabDragEnd}>
-                  <SortableContext items={tabs.map((t) => t.id)} strategy={horizontalListSortingStrategy}>
-                    {tabs.map((tab) => (
+                  <SortableContext items={visibleTabs.map((t) => t.id)} strategy={horizontalListSortingStrategy}>
+                    {visibleTabs.map((tab) => (
                       <SortableTab key={tab.id} tab={tab} isActive={activeTabId === tab.id} isEditable={isEditable} onSelect={setActiveTabId} onUpdateName={updateTabName} onDelete={requestDeleteTab} />
                     ))}
                   </SortableContext>
@@ -1180,6 +1566,13 @@ export default function EditorPage() {
           <div className="flex items-center gap-1 shrink-0 pb-0.5">
             {isEditable && (
               <>
+                <button
+                  onClick={() => setIsBulkSetupOpen(true)}
+                  className="flex items-center gap-1 px-2.5 py-1 bg-emerald-600 text-white hover:bg-emerald-700 rounded-t-md transition-colors text-xs font-semibold shadow-sm"
+                  title="Excelの競技設定表を貼り付けて競技タブを一括作成・更新します"
+                >
+                  <Layers size={13} /> 競技一括設定
+                </button>
                 <button onClick={addTab} className="flex items-center gap-1 px-2.5 py-1 bg-slate-200 text-slate-600 hover:text-emerald-600 hover:bg-slate-300 rounded-t-md transition-colors text-xs font-medium"><Plus size={13} /> タブ追加</button>
                 <button onClick={requestClearCurrentTab} className="flex items-center gap-1 px-2.5 py-1 bg-slate-200 text-slate-600 hover:text-red-600 hover:bg-red-100 rounded-t-md transition-colors text-xs font-medium"><Eraser size={13} /> タブ消去</button>
               </>
@@ -1194,49 +1587,111 @@ export default function EditorPage() {
           </div>
         </div>
 
-        {/* 表領域 */}
-        <div ref={tableWrapperRef} className="bg-white rounded-b-xl rounded-tl-xl shadow-lg border border-slate-200 flex-1 min-h-0 overflow-auto relative z-0">
-          <table className="w-full min-w-[960px] border-collapse table-fixed relative">
-            <colgroup>
-              <col className="w-8" />
-              {COLUMNS.map((col, idx) => (
-                <col key={idx} className={col.width} />
-              ))}
-            </colgroup>
-            <thead className="bg-slate-800 text-white sticky top-0 z-30 shadow-sm">
-              <tr className="text-xs tracking-wider">
-                <th className="py-2 px-1 font-medium"></th>
-                {COLUMNS.map((col, idx) => (
-                  <th key={idx} className="py-2 px-2 text-left font-semibold">{col.name}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody ref={tableBodyRef} className="relative">
-              <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleRowDragEnd}>
-                <SortableContext items={activeTab.rows.map((r) => r.id)} strategy={verticalListSortingStrategy}>
-                  {activeTab.rows.map((row, rowIndex) => (
-                    <SortableRow
-                      key={row.id} row={row} rowIndex={rowIndex}
-                      isEditable={isEditable} updateCell={updateCell} handlePaste={handlePaste} duplicateColors={duplicateColors}
-                      intervalWarnings={intervalWarnings} suggestions={suggestions} onContextMenu={handleContextMenu}
-                      hoveredMatch={hoveredMatch} onHoverCell={handleHoverCell} onLeaveCell={handleLeaveCell}
-                    />
-                  ))}
-                </SortableContext>
-              </DndContext>
-            </tbody>
-          </table>
+        {/* メインカード（上部に正式競技名バー ＋ 下部にスクロール表領域） */}
+        <div className="bg-white rounded-b-xl rounded-tl-xl shadow-lg border border-slate-200 flex-1 min-h-0 flex flex-col overflow-hidden">
+          
+          {/* 表上部の正式競技名・メタ情報バー */}
+          <div className="px-3.5 py-2 bg-gradient-to-r from-emerald-50/80 via-white to-slate-50 border-b border-slate-200 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="px-2 py-0.5 bg-emerald-700 text-white text-xs font-bold rounded shadow-sm shrink-0">
+                  {activeTab.name}
+                </span>
+                {activeTab.date && !activeFormalTitle.includes(formatDateLabel(activeTab.date).split("(")[0]) && (
+                  <span className="px-2 py-0.5 bg-slate-200/80 text-slate-700 text-xs font-semibold rounded shrink-0">
+                    {formatDateLabel(activeTab.date)}
+                  </span>
+                )}
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-800 truncate">
+                  {activeFormalTitle || activeTab.name}
+                </h2>
+                <span className="text-xs font-semibold text-emerald-800 bg-emerald-100/80 border border-emerald-200 px-2 py-0.5 rounded-full shrink-0">
+                  エントリー {activeTabEntryCount} 件
+                </span>
+              </div>
 
-          {/* ホバー時カッコ描画 */}
-          {hoverBrackets.map((bracket, i) => (
-            <div key={i} className="absolute right-12 pointer-events-none z-30 flex items-center justify-end animate-in fade-in duration-150" style={{ top: `${bracket.top}px`, height: `${bracket.height}px`, width: "36px" }}>
-              <div className="w-full h-full border-r-2 border-t-2 border-b-2 border-emerald-500 rounded-r-xl relative shadow-sm">
-                <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 bg-emerald-600 text-white text-[11px] font-bold px-2 py-0.5 rounded-full shadow-lg whitespace-nowrap flex items-center gap-1 border border-white">
-                  <span>間 {bracket.gap} 頭</span>
+              {isEditable && (
+                <button
+                  onClick={() => setIsEditingTabMeta((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-emerald-700 px-2 py-1 rounded hover:bg-slate-100 transition-colors shrink-0"
+                >
+                  <Pencil size={12} />
+                  <span>{isEditingTabMeta ? "閉じる" : "競技情報を編集"}</span>
+                </button>
+              )}
+            </div>
+
+            {isEditable && isEditingTabMeta && (
+              <div className="mt-2 pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <label className="text-slate-500 font-semibold shrink-0 w-16">日付:</label>
+                  <input
+                    type="text"
+                    placeholder="例: 2026/12/18"
+                    value={activeTab.date || ""}
+                    onChange={(e) => updateActiveTabMeta({ date: normalizeDateStr(e.target.value) })}
+                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 sm:col-span-2">
+                  <label className="text-slate-500 font-semibold shrink-0 w-20">正式表示名:</label>
+                  <input
+                    type="text"
+                    placeholder="例: 【12/18(金)】第1競技 標準障害90"
+                    value={activeTab.entryDisplayName ?? activeTab.fullName ?? ""}
+                    onChange={(e) => updateActiveTabMeta({ entryDisplayName: e.target.value, fullName: e.target.value })}
+                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                  />
                 </div>
               </div>
-            </div>
-          ))}
+            )}
+          </div>
+
+          {/* スクロール可能な表領域（ホバーカッコの座標基準を維持するため tableWrapperRef はここ） */}
+          <div ref={tableWrapperRef} className="flex-1 min-h-0 overflow-auto relative z-0">
+            <table className="w-full min-w-[960px] border-collapse table-fixed relative">
+              <colgroup>
+                <col className="w-8" />
+                {COLUMNS.map((col, idx) => (
+                  <col key={idx} className={col.width} />
+                ))}
+              </colgroup>
+              <thead className="bg-slate-800 text-white sticky top-0 z-30 shadow-sm">
+                <tr className="text-xs tracking-wider">
+                  <th className="py-2 px-1 font-medium"></th>
+                  {COLUMNS.map((col, idx) => (
+                    <th key={idx} className="py-2 px-2 text-left font-semibold">{col.name}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody ref={tableBodyRef} className="relative">
+                <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleRowDragEnd}>
+                  <SortableContext items={activeTab.rows.map((r) => r.id)} strategy={verticalListSortingStrategy}>
+                    {activeTab.rows.map((row, rowIndex) => (
+                      <SortableRow
+                        key={row.id} row={row} rowIndex={rowIndex}
+                        isEditable={isEditable} updateCell={updateCell} handlePaste={handlePaste} duplicateColors={duplicateColors}
+                        intervalWarnings={intervalWarnings} suggestions={suggestions} onContextMenu={handleContextMenu}
+                        hoveredMatch={hoveredMatch} onHoverCell={handleHoverCell} onLeaveCell={handleLeaveCell}
+                      />
+                    ))}
+                  </SortableContext>
+                </DndContext>
+              </tbody>
+            </table>
+
+            {/* ホバー時カッコ描画 */}
+            {hoverBrackets.map((bracket, i) => (
+              <div key={i} className="absolute right-12 pointer-events-none z-30 flex items-center justify-end animate-in fade-in duration-150" style={{ top: `${bracket.top}px`, height: `${bracket.height}px`, width: "36px" }}>
+                <div className="w-full h-full border-r-2 border-t-2 border-b-2 border-emerald-500 rounded-r-xl relative shadow-sm">
+                  <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 bg-emerald-600 text-white text-[11px] font-bold px-2 py-0.5 rounded-full shadow-lg whitespace-nowrap flex items-center gap-1 border border-white">
+                    <span>間 {bracket.gap} 頭</span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
         </div>
 
       </div>
@@ -1254,224 +1709,31 @@ export default function EditorPage() {
         </div>
       )}
 
-      {/* パスワード入力モーダル */}
-      {isAuthModalOpen && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full p-6 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold flex items-center gap-2 text-slate-800">
-                <Lock size={18} className="text-slate-600" /> 編集モードへ切替
-              </h3>
-              <button onClick={() => setIsAuthModalOpen(false)} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
-            </div>
-            <p className="text-sm text-slate-600 mb-4">この大会の編集パスワードを入力してください。</p>
-            <input type="password" placeholder="パスワード" value={inputPassword} onChange={(e) => setInputPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && handleAuthSubmit()} className={`w-full border rounded-lg px-3 py-2 mb-2 focus:outline-none focus:ring-2 ${authError ? "border-red-500 focus:ring-red-500" : "border-slate-300 focus:ring-emerald-500"}`} />
-            {authError && <p className="text-red-500 text-xs mb-4">パスワードが間違っています。</p>}
-            <button onClick={handleAuthSubmit} className="w-full mt-4 bg-slate-800 hover:bg-slate-900 text-white font-bold py-2.5 rounded-lg transition-colors">ロックを解除する</button>
-          </div>
-        </div>
-      )}
-
-      {/* 分析モーダル */}
-      {isAnalyzerOpen && (
-        <div className="fixed inset-0 z-[110] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
-          <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full max-h-[85vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+      {/* 競技一括設定モーダル（Excelコピペ対応） */}
+      {isBulkSetupOpen && isEditable && (
+        <div className="fixed inset-0 z-[160] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full max-h-[88vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
             <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
-                <Clock size={18} className="text-amber-400" />
-                <h3 className="text-base font-bold">出番間隔・複数エントリー分析</h3>
+                <Layers size={18} className="text-emerald-400" />
+                <h3 className="text-base font-bold">競技タブの一括設定（Excelコピー＆ペースト）</h3>
               </div>
-              <button onClick={() => setIsAnalyzerOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
+              <button onClick={() => setIsBulkSetupOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
                 <X size={18} />
               </button>
             </div>
 
-            {isEditable && (
-              <div className="bg-amber-50/80 px-5 py-2.5 border-b border-amber-200/60 flex items-center justify-between text-xs text-amber-900 shrink-0">
-                <div className="flex items-center gap-2">
-                  <SlidersHorizontal size={14} className="text-amber-700 shrink-0" />
-                  <span className="font-semibold">連投・近接判定の間隔閾値:</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={minIntervalThreshold}
-                    onChange={(e) => setMinIntervalThreshold(Number(e.target.value))}
-                    className="bg-white border border-amber-300 rounded px-2 py-1 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
-                  >
-                    <option value={2}>2 出番以下（直後）</option>
-                    <option value={3}>3 出番以下</option>
-                    <option value={5}>5 出番以下（標準）</option>
-                    <option value={8}>8 出番以下</option>
-                    <option value={10}>10 出番以下</option>
-                  </select>
-                </div>
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-slate-50">
+              <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-950 leading-relaxed">
+                <p className="font-bold mb-1">使い方：</p>
+                <p>
+                  Excelの競技設定表（<span className="font-semibold">競技番号・種目・日付・エントリー表示名・競技名・短縮名</span>）をそのまま範囲選択してコピーし、下の欄に貼り付けてください（見出し行を含めても含めなくても自動認識します。短縮名1列だけの貼り付けにも対応しています）。
+                </p>
               </div>
-            )}
 
-            <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
-              {tournamentAnalytics.length === 0 ? (
-                <div className="text-center py-12 text-slate-400 text-sm flex flex-col items-center gap-2">
-                  <CheckCircle2 size={32} className="text-emerald-500 opacity-60" />
-                  <span>複数回エントリーされている選手・馬匹はありません。</span>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="text-xs text-slate-600 font-medium px-1">
-                    全競技（全タブ）を通して2回以上エントリーされている選手および馬匹の一覧です。
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {tournamentAnalytics.map((item, idx) => (
-                      <div key={idx} className="bg-white border border-slate-200 rounded-lg p-3 shadow-sm hover:border-amber-300 transition-colors">
-                        <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
-                          <div className="flex items-center gap-1.5 font-bold text-sm text-slate-800">
-                            <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${item.type === "rider" ? "bg-sky-100 text-sky-800" : "bg-emerald-100 text-emerald-800"}`}>
-                              {item.type === "rider" ? "選手" : "馬匹"}
-                            </span>
-                            <span>{item.name}</span>
-                          </div>
-                          <span className="text-xs bg-amber-100 text-amber-900 px-2 py-0.5 rounded-full font-bold">
-                            計 {item.totalEntries} 出番
-                          </span>
-                        </div>
-                        <div className="space-y-1 text-xs">
-                          {item.entries.map((entry, eIdx) => (
-                            <div key={eIdx} className="flex items-center justify-between bg-slate-50 px-2.5 py-1 rounded text-slate-600">
-                              <span className="font-semibold text-slate-700">{entry.tabName}</span>
-                              <span className="font-mono bg-white border border-slate-200 px-1.5 py-0.5 rounded text-[11px]">
-                                出番 #{entry.order}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="px-5 py-2.5 bg-white border-t border-slate-200 flex justify-between items-center text-xs text-slate-500 shrink-0">
-              <span>💡 同じ競技内での重複出番はメイン画面上で自動的に色分け表示されます。</span>
-              <button onClick={() => setIsAnalyzerOpen(false)} className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-medium transition-colors">閉じる</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 全体検索モーダル */}
-      {isSearchModalOpen && (
-        <div className="fixed inset-0 z-[100] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
-          <div className="bg-white rounded-xl shadow-2xl max-w-6xl w-full max-h-[85vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
-            <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2">
-                <Search size={18} className="text-emerald-400" />
-                <h3 className="text-base font-bold">検索結果一覧</h3>
-                <span className="text-xs bg-slate-700 text-slate-200 px-2 py-0.5 rounded-full ml-2">
-                  キーワード: 「<span className="text-emerald-300 font-semibold">{searchQuery}</span>」 ({searchResults.length}件該当)
-                </span>
-              </div>
-              <button onClick={() => setIsSearchModalOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
-                <X size={18} />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
-              {searchResults.length === 0 ? (
-                <div className="text-center py-12 text-slate-400 text-sm">該当するデータが見つかりませんでした。</div>
-              ) : (
-                <div className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-x-auto">
-                  <table className="w-full border-collapse text-xs text-left">
-                    <thead className="bg-slate-100 text-slate-700 border-b border-slate-200 font-semibold">
-                      <tr>
-                        <th className="py-2 px-3 border-r border-slate-200 bg-slate-200/60 w-32">対象競技 (タブ)</th>
-                        {COLUMNS.map((col, idx) => (
-                          <th key={idx} className="py-2 px-2.5 border-r border-slate-200 last:border-r-0">{col.name}</th>
-                        ))}
-                        <th className="py-2 px-3 text-center w-24">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {searchResults.map((result, idx) => {
-                        const rowCopyStr = result.row.values.join("\t");
-                        return (
-                          <tr
-                            key={`${result.tabId}-${result.rowIndex}-${idx}`}
-                            onContextMenu={(e) => handleContextMenu(e, result.rowIndex, rowCopyStr)}
-                            className="border-b border-slate-100 hover:bg-emerald-50/50 transition-colors group"
-                          >
-                            <td className="py-2 px-3 font-semibold text-emerald-900 bg-slate-50 border-r border-slate-200 group-hover:bg-emerald-100/40">
-                              {result.tabName}
-                            </td>
-                            {result.row.values.map((val, cIdx) => (
-                              <td key={cIdx} className="py-2 px-2.5 border-r border-slate-100 last:border-r-0 text-slate-700">
-                                <HighlightMatch text={val} query={searchQuery} />
-                              </td>
-                            ))}
-                            <td className="py-1.5 px-2 text-center">
-                              <button
-                                onClick={() => handleJumpToTab(result.tabId)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-medium text-[11px] transition-colors shadow-sm"
-                              >
-                                <ExternalLink size={12} /> 移動
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            <div className="px-5 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between text-xs text-slate-500 shrink-0">
-              <div>💡 検索結果の行を右クリックすると、その行のデータをコピーできます。</div>
-              <button onClick={() => setIsSearchModalOpen(false)} className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg font-medium transition-colors">閉じる</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* カスタム モーダル */}
-      {modal.isOpen && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/40 flex items-center justify-center p-4 backdrop-blur-sm transition-opacity">
-          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="px-5 py-4">
-              <div className="flex items-center gap-2.5 mb-3">
-                {modal.type === "confirm" ? (
-                  <AlertTriangle className="text-amber-500 shrink-0" size={22} />
-                ) : (
-                  <Info className="text-emerald-500 shrink-0" size={22} />
-                )}
-                <h3 className="text-base font-bold text-slate-800">{modal.title}</h3>
-              </div>
-              <p className="text-slate-600 text-xs sm:text-sm whitespace-pre-wrap leading-relaxed">
-                {modal.message}
-              </p>
-            </div>
-            <div className="bg-slate-50 px-5 py-3 flex justify-end gap-2 border-t border-slate-100">
-              {modal.type === "confirm" && (
-                <button 
-                  onClick={closeModal} 
-                  className="px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-600 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
-                >
-                  キャンセル
-                </button>
-              )}
-              <button 
-                onClick={() => {
-                  if (modal.onConfirm) modal.onConfirm();
-                  closeModal();
-                }} 
-                className={`px-3 py-1.5 text-xs sm:text-sm font-medium text-white rounded-lg transition-colors shadow-sm ${modal.type === "confirm" ? modal.confirmColor : "bg-emerald-600 hover:bg-emerald-700"}`}
-              >
-                {modal.type === "confirm" ? modal.confirmLabel : "OK"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-    </div>
-  );
-}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-bold text-slate-700">1. Excelからコピーした表を貼り付け</label>
+                  {bulkPasteText && (
+                    <button
+                      onClick={() =>
