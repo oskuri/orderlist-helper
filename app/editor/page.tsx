@@ -110,8 +110,14 @@ const SortableTab = ({ tab, isActive, isEditable, onSelect, onUpdateName, onDele
         value={tab.name}
         onChange={(e) => onUpdateName(tab.id, e.target.value)}
         readOnly={!isEditable}
-        onPointerDown={(e) => isEditable && e.stopPropagation()}
-        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => {
+          if (isEditable) e.stopPropagation();
+        }}
+        onClick={(e) => {
+          // ★修正: Viewモードでも編集モードでも、タブ名クリックで確実にそのタブを選択する
+          onSelect(tab.id);
+          if (isEditable) e.stopPropagation();
+        }}
         className={`bg-transparent outline-none font-semibold w-20 text-xs sm:text-sm ${
           isActive ? "text-emerald-900" : "text-slate-600"
         } ${isEditable ? 'cursor-text' : 'cursor-pointer'}`}
@@ -345,6 +351,13 @@ export default function EditorPage() {
   const [minIntervalThreshold, setMinIntervalThreshold] = useState<number>(5);
   const [isAnalyzerOpen, setIsAnalyzerOpen] = useState<boolean>(false);
 
+  // ★追加: DB初期読込直後やタブ切替だけでは不要なDB保存を走らせないための参照
+  const activeTabIdRef = useRef<string>("");
+  useEffect(() => {
+    activeTabIdRef.current = activeTabId;
+  }, [activeTabId]);
+  const lastSavedSnapshotRef = useRef<string>("");
+
   // ホバー結び線ステート
   const [hoveredMatch, setHoveredMatch] = useState<HoveredMatch>(null);
   const [hoverBrackets, setHoverBrackets] = useState<{ top: number; height: number; gap: number }[]>([]);
@@ -370,13 +383,18 @@ export default function EditorPage() {
     onConfirm?: () => void;
   }>({ isOpen: false, title: "", message: "", type: "alert" });
 
+  // ★重要: Hooksは必ず return null より上で1回だけ呼び出す（React Error #310 対策）
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+  );
+
   // 1. 初期データ読込
   useEffect(() => {
     const initData = async () => {
       const urlParams = new URLSearchParams(window.location.search);
       const currentId = urlParams.get("id");
 
-      // IDがない場合はトップページに強制リダイレクト
       if (!currentId) {
         window.location.href = "/";
         return;
@@ -385,7 +403,7 @@ export default function EditorPage() {
 
       if (!supabase) {
         setSaveStatus("offline");
-        setIsEditable(true); // オフライン時は全開放
+        setIsEditable(true);
         const saved = localStorage.getItem("equestrian-data-v3");
         if (saved) {
           try {
@@ -414,15 +432,25 @@ export default function EditorPage() {
 
         if (data && data.data) {
           const payload = data.data;
-          setTournamentName(data.name || payload.tournamentName || "");
-          setTabs(payload.tabs || []);
-          setActiveTabId(payload.activeTabId || (payload.tabs?.[0]?.id || ""));
-          if (payload.minIntervalThreshold !== undefined) setMinIntervalThreshold(payload.minIntervalThreshold);
-          
+          const loadedName = data.name || payload.tournamentName || "";
+          const loadedTabs = payload.tabs || [];
+          const loadedThreshold = payload.minIntervalThreshold !== undefined ? payload.minIntervalThreshold : 5;
           const dbPassword = payload.editPassword || "";
+
+          setTournamentName(loadedName);
+          setTabs(loadedTabs);
+          setActiveTabId(payload.activeTabId || (loadedTabs[0]?.id || ""));
+          setMinIntervalThreshold(loadedThreshold);
           setSavedPassword(dbPassword);
 
-          // 作成者かどうかチェック
+          // 初期ロード時のスナップショットを記録（画面を開いた瞬間の無駄な保存を防止）
+          lastSavedSnapshotRef.current = JSON.stringify({
+            tabs: loadedTabs,
+            tournamentName: loadedName,
+            minIntervalThreshold: loadedThreshold,
+            savedPassword: dbPassword,
+          });
+
           const sessionPw = sessionStorage.getItem(`eq_auth_${currentId}`);
           if (dbPassword === "" || sessionPw === dbPassword) {
             setIsEditable(true);
@@ -455,10 +483,27 @@ export default function EditorPage() {
           if (payload.new && payload.new.data) {
             isRemoteUpdateRef.current = true;
             const remoteData = payload.new.data;
-            setTournamentName(payload.new.name || remoteData.tournamentName || "");
-            if (remoteData.tabs) setTabs(remoteData.tabs);
-            if (remoteData.activeTabId) setActiveTabId(remoteData.activeTabId);
-            if (remoteData.minIntervalThreshold !== undefined) setMinIntervalThreshold(remoteData.minIntervalThreshold);
+            const remoteName = payload.new.name || remoteData.tournamentName || "";
+            const remoteTabs = remoteData.tabs;
+            const remoteThreshold = remoteData.minIntervalThreshold;
+
+            setTournamentName(remoteName);
+            if (remoteTabs) {
+              setTabs(remoteTabs);
+              // 自分が開いていたタブが削除された場合のみ、先頭タブにフォールバックする
+              setActiveTabId((prevId) =>
+                remoteTabs.some((t: TabData) => t.id === prevId) ? prevId : (remoteTabs[0]?.id || "")
+              );
+            }
+            // ★改善1: activeTabIdの強制同期を行わない（各端末で自由に別のタブを閲覧可能にする）
+            if (remoteThreshold !== undefined) setMinIntervalThreshold(remoteThreshold);
+
+            lastSavedSnapshotRef.current = JSON.stringify({
+              tabs: remoteTabs || tabs,
+              tournamentName: remoteName,
+              minIntervalThreshold: remoteThreshold !== undefined ? remoteThreshold : minIntervalThreshold,
+              savedPassword: remoteData.editPassword ?? savedPassword,
+            });
             
             setTimeout(() => { isRemoteUpdateRef.current = false; }, 300);
           }
@@ -468,13 +513,26 @@ export default function EditorPage() {
     return () => { supabase.removeChannel(channel); };
   }, [tournamentId]);
 
-  // 3. オートセーブ処理
+  // 3-A. ローカルストレージ保存（タブ切り替えを含む）
   useEffect(() => {
     if (!isLoaded) return;
     localStorage.setItem("equestrian-data-v3", JSON.stringify({ tabs, activeTabId, tournamentName, minIntervalThreshold }));
+  }, [tabs, activeTabId, tournamentName, minIntervalThreshold, isLoaded]);
 
-    // 編集権限がない、またはリモートからの更新時はセーブしない
-    if (!isEditable || isRemoteUpdateRef.current || !supabase || !tournamentId) return;
+  // 3-B. Supabaseオートセーブ処理（★改善2: タブ切り替えだけではDB保存を走らせない）
+  useEffect(() => {
+    if (!isLoaded || !isEditable || isRemoteUpdateRef.current || !supabase || !tournamentId) return;
+
+    const currentSnapshot = JSON.stringify({
+      tabs,
+      tournamentName,
+      minIntervalThreshold,
+      savedPassword,
+    });
+
+    // 実データ（表の中身・大会名・閾値・パスワード）に変化がなければDB通信をスキップ
+    if (currentSnapshot === lastSavedSnapshotRef.current) return;
+    lastSavedSnapshotRef.current = currentSnapshot;
 
     setSaveStatus("saving");
     if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
@@ -484,7 +542,13 @@ export default function EditorPage() {
         const { error } = await supabase.from("tournaments").upsert({
             id: tournamentId,
             name: tournamentName,
-            data: { tabs, activeTabId, tournamentName, minIntervalThreshold, editPassword: savedPassword },
+            data: {
+              tabs,
+              activeTabId: activeTabIdRef.current,
+              tournamentName,
+              minIntervalThreshold,
+              editPassword: savedPassword
+            },
             updated_at: new Date().toISOString()
           });
         if (error) setSaveStatus("error");
@@ -493,7 +557,7 @@ export default function EditorPage() {
         setSaveStatus("error");
       }
     }, 500);
-  }, [tabs, activeTabId, tournamentName, minIntervalThreshold, isLoaded, isEditable, tournamentId, savedPassword]);
+  }, [tabs, tournamentName, minIntervalThreshold, isLoaded, isEditable, tournamentId, savedPassword]);
 
   useEffect(() => {
     const handleClickOutside = () => setContextMenu((prev) => ({ ...prev, visible: false }));
@@ -765,15 +829,10 @@ export default function EditorPage() {
     setContextMenu((prev) => ({ ...prev, visible: false }));
   };
 
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
-  );
-
   const handleRowDragEnd = (event: any) => {
     if (!isEditable) return;
     const { active, over } = event;
-    if (active.id !== over.id && activeTab) {
+    if (over && active.id !== over.id && activeTab) {
       const oldIndex = activeTab.rows.findIndex((r) => r.id === active.id);
       const newIndex = activeTab.rows.findIndex((r) => r.id === over.id);
       const newRows = arrayMove(activeTab.rows, oldIndex, newIndex);
@@ -784,7 +843,7 @@ export default function EditorPage() {
   const handleTabDragEnd = (event: any) => {
     if (!isEditable) return;
     const { active, over } = event;
-    if (active.id !== over.id) {
+    if (over && active.id !== over.id) {
       const oldIndex = tabs.findIndex((t) => t.id === active.id);
       const newIndex = tabs.findIndex((t) => t.id === over.id);
       setTabs(arrayMove(tabs, oldIndex, newIndex));
@@ -1009,7 +1068,7 @@ export default function EditorPage() {
 
           <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium bg-slate-50 border border-slate-200 text-slate-600 shrink-0">
             {saveStatus === "saving" && <><RefreshCw size={12} className="animate-spin text-amber-500" /><span className="text-amber-600">保存中...</span></>}
-            {saveStatus === "saved" && <><Cloud size={13} className="text-emerald-500" /><span className="text-emerald-700">クラウド同期中</span></>}
+            {saveStatus === "saved" && <><Cloud size={13} className="text-emerald-500" /><span className="text-emerald-700">クラウド同期済</span></>}
             {saveStatus === "offline" && <><CloudOff size={13} className="text-slate-400" /><span className="text-slate-500">ローカル保存</span></>}
             {saveStatus === "error" && <><AlertTriangle size={13} className="text-red-500" /><span className="text-red-600">保存エラー</span></>}
           </div>
