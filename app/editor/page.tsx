@@ -20,6 +20,10 @@ const supabase: SupabaseClient | null = (supabaseUrl && supabaseAnonKey)
   ? createClient(supabaseUrl, supabaseAnonKey) 
   : null;
 
+// ――― オートセーブ設定 ―――
+const AUTOSAVE_DEBOUNCE_MS = 3000; // 手が止まってから3秒後に保存
+const AUTOSAVE_MAX_WAIT_MS = 30000; // 連続操作中でも最大30秒ごとに一度保存
+
 // ――― 定数・型定義 ―――
 const COLUMNS = [
   { name: "OP", width: "w-12" },
@@ -157,12 +161,10 @@ const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; s
     nameIdx = firstRow.findIndex((c) => c === "競技名");
     shortIdx = firstRow.findIndex((c) => c.includes("短縮名"));
 
-    // 「短縮名」1列のみの見出しだった場合などのフォールバック
     if (shortIdx === -1) {
       shortIdx = firstRow.length - 1;
     }
   } else {
-    // 見出し行なしでコピーされた場合の列位置自動推定
     const dateRegex = /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$|^\d{1,2}[\/\-]\d{1,2}(\([月火水木金土日]\))?$/;
     const sampleRow = rows.find((r) => r.some((c) => dateRegex.test(c))) || rows[0];
     const detectedDateCol = sampleRow.findIndex((c) => dateRegex.test(c));
@@ -170,7 +172,6 @@ const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; s
     if (detectedDateCol !== -1) {
       dateIdx = detectedDateCol;
       if (sampleRow.length >= detectedDateCol + 4) {
-        // [..., 日付, エントリー表示名, 競技名, 短縮名, ...] の標準構成
         entryIdx = detectedDateCol + 1;
         nameIdx = detectedDateCol + 2;
         shortIdx = detectedDateCol + 3;
@@ -501,7 +502,7 @@ export default function EditorPage() {
   const [isLoaded, setIsLoaded] = useState(false);
   const [isCopied, setIsCopied] = useState(false);
   const [isShareCopied, setIsShareCopied] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error" | "offline">("saved");
+  const [saveStatus, setSaveStatus] = useState<"saved" | "pending" | "saving" | "error" | "offline">("saved");
 
   // 日付フィルター＆競技一括設定・個別メタ編集ステート
   const [selectedDateFilter, setSelectedDateFilter] = useState<string>("ALL");
@@ -515,19 +516,47 @@ export default function EditorPage() {
   const tableBodyRef = useRef<HTMLTableSectionElement>(null);
   const tableWrapperRef = useRef<HTMLDivElement>(null);
 
-  const isRemoteUpdateRef = useRef(false);
-  const autosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
-
   // 出番間隔閾値
   const [minIntervalThreshold, setMinIntervalThreshold] = useState<number>(5);
   const [isAnalyzerOpen, setIsAnalyzerOpen] = useState<boolean>(false);
 
-  // DB初期読込直後やタブ切替だけでは不要なDB保存を走らせないための参照
-  const activeTabIdRef = useRef<string>("");
+  // ――― エコーバック防止＆上限つきデバウンス保存用の参照 ―――
+  // ※ useRefのみを使用し、描画結果（SSR/Hydration）に一切影響を与えない安全な設計
+  const clientIdRef = useRef<string>("");
   useEffect(() => {
-    activeTabIdRef.current = activeTabId;
-  }, [activeTabId]);
+    clientIdRef.current = crypto.randomUUID();
+  }, []);
+
+  const isRemoteUpdateRef = useRef(false);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const maxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasUnsavedChangesRef = useRef<boolean>(false);
+  const isSavingRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>("");
+
+  // タイマー発火時やタブ離脱時に常に最新のステートを参照するためのRef
+  const latestStateRef = useRef({
+    tournamentId: "",
+    tournamentName: "",
+    tabs: [] as TabData[],
+    activeTabId: "",
+    minIntervalThreshold: 5,
+    savedPassword: "",
+    isEditable: false,
+    isLoaded: false,
+  });
+  useEffect(() => {
+    latestStateRef.current = {
+      tournamentId,
+      tournamentName,
+      tabs,
+      activeTabId,
+      minIntervalThreshold,
+      savedPassword,
+      isEditable,
+      isLoaded,
+    };
+  }, [tournamentId, tournamentName, tabs, activeTabId, minIntervalThreshold, savedPassword, isEditable, isLoaded]);
 
   // ホバー結び線ステート
   const [hoveredMatch, setHoveredMatch] = useState<HoveredMatch>(null);
@@ -558,6 +587,88 @@ export default function EditorPage() {
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
+
+  // タイマー解除ヘルパー
+  const clearAutosaveTimers = useCallback(() => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    if (maxWaitTimerRef.current) {
+      clearTimeout(maxWaitTimerRef.current);
+      maxWaitTimerRef.current = null;
+    }
+  }, []);
+
+  // DBへの保存実行本体（デバウンス満了・30秒上限満了・編集終了・画面切替時に呼ばれる）
+  const flushSaveToSupabase = useCallback(async () => {
+    clearAutosaveTimers();
+
+    const state = latestStateRef.current;
+    if (!supabase || !state.isLoaded || !state.isEditable || !state.tournamentId) return;
+
+    const snapshotToSave = JSON.stringify({
+      tabs: state.tabs,
+      tournamentName: state.tournamentName,
+      minIntervalThreshold: state.minIntervalThreshold,
+      savedPassword: state.savedPassword,
+    });
+
+    if (snapshotToSave === lastSavedSnapshotRef.current) {
+      hasUnsavedChangesRef.current = false;
+      setSaveStatus("saved");
+      return;
+    }
+
+    isSavingRef.current = true;
+    setSaveStatus("saving");
+
+    try {
+      const { error } = await supabase.from("tournaments").upsert({
+        id: state.tournamentId,
+        name: state.tournamentName,
+        data: {
+          tabs: state.tabs,
+          activeTabId: state.activeTabId,
+          tournamentName: state.tournamentName,
+          minIntervalThreshold: state.minIntervalThreshold,
+          editPassword: state.savedPassword,
+          lastUpdatedBy: clientIdRef.current, // 自分の保存エコー識別用
+        },
+        updated_at: new Date().toISOString(),
+      });
+
+      if (error) {
+        setSaveStatus("error");
+      } else {
+        lastSavedSnapshotRef.current = snapshotToSave;
+
+        // 保存通信中にさらにユーザーの手元のデータが進んでいた場合は、再度3秒タイマーを予約する
+        const latestNow = latestStateRef.current;
+        const latestSnapshot = JSON.stringify({
+          tabs: latestNow.tabs,
+          tournamentName: latestNow.tournamentName,
+          minIntervalThreshold: latestNow.minIntervalThreshold,
+          savedPassword: latestNow.savedPassword,
+        });
+
+        if (latestSnapshot !== snapshotToSave) {
+          hasUnsavedChangesRef.current = true;
+          setSaveStatus("pending");
+          autosaveTimerRef.current = setTimeout(() => {
+            flushSaveToSupabase();
+          }, AUTOSAVE_DEBOUNCE_MS);
+        } else {
+          hasUnsavedChangesRef.current = false;
+          setSaveStatus("saved");
+        }
+      }
+    } catch (e) {
+      setSaveStatus("error");
+    } finally {
+      isSavingRef.current = false;
+    }
+  }, [clearAutosaveTimers]);
 
   // 1. 初期データ読込
   useEffect(() => {
@@ -640,7 +751,7 @@ export default function EditorPage() {
     initData();
   }, []);
 
-  // 2. リアルタイム同期
+  // 2. リアルタイム同期（自分の保存エコー＆編集中データの巻き戻り防止つき）
   useEffect(() => {
     if (!supabase || !tournamentId) return;
 
@@ -651,8 +762,19 @@ export default function EditorPage() {
         { event: "UPDATE", schema: "public", table: "tournaments", filter: `id=eq.${tournamentId}` },
         (payload) => {
           if (payload.new && payload.new.data) {
-            isRemoteUpdateRef.current = true;
             const remoteData = payload.new.data;
+
+            // ★重要1: 自分自身が送信した保存の跳ね返り（エコー）なら完全に無視する
+            if (remoteData.lastUpdatedBy && remoteData.lastUpdatedBy === clientIdRef.current) {
+              return;
+            }
+
+            // ★重要2: 自分が編集モードで未保存の入力中、または保存通信中の場合も古いデータでの上書きを防ぐ
+            if (latestStateRef.current.isEditable && (hasUnsavedChangesRef.current || isSavingRef.current)) {
+              return;
+            }
+
+            isRemoteUpdateRef.current = true;
             const remoteName = payload.new.name || remoteData.tournamentName || "";
             const remoteTabs = remoteData.tabs ? normalizeTabs(remoteData.tabs) : undefined;
             const remoteThreshold = remoteData.minIntervalThreshold;
@@ -666,14 +788,15 @@ export default function EditorPage() {
             }
             if (remoteThreshold !== undefined) setMinIntervalThreshold(remoteThreshold);
 
+            const currentState = latestStateRef.current;
             lastSavedSnapshotRef.current = JSON.stringify({
-              tabs: remoteTabs || tabs,
+              tabs: remoteTabs || currentState.tabs,
               tournamentName: remoteName,
-              minIntervalThreshold: remoteThreshold !== undefined ? remoteThreshold : minIntervalThreshold,
-              savedPassword: remoteData.editPassword ?? savedPassword,
+              minIntervalThreshold: remoteThreshold !== undefined ? remoteThreshold : currentState.minIntervalThreshold,
+              savedPassword: remoteData.editPassword ?? currentState.savedPassword,
             });
             
-            setTimeout(() => { isRemoteUpdateRef.current = false; }, 300);
+            setTimeout(() => { isRemoteUpdateRef.current = false; }, 100);
           }
         }
       ).subscribe();
@@ -681,13 +804,13 @@ export default function EditorPage() {
     return () => { supabase.removeChannel(channel); };
   }, [tournamentId]);
 
-  // 3-A. ローカルストレージ保存（タブ切り替えを含む）
+  // 3-A. ローカルストレージ保存（0秒・即時保存）
   useEffect(() => {
     if (!isLoaded) return;
     localStorage.setItem("equestrian-data-v3", JSON.stringify({ tabs, activeTabId, tournamentName, minIntervalThreshold }));
   }, [tabs, activeTabId, tournamentName, minIntervalThreshold, isLoaded]);
 
-  // 3-B. Supabaseオートセーブ処理（タブ切り替え・日付フィルター変更だけではDB保存を走らせない）
+  // 3-B. Supabaseオートセーブ予約（3秒デバウンス ＋ 最大30秒上限つき）
   useEffect(() => {
     if (!isLoaded || !isEditable || isRemoteUpdateRef.current || !supabase || !tournamentId) return;
 
@@ -698,33 +821,49 @@ export default function EditorPage() {
       savedPassword,
     });
 
-    if (currentSnapshot === lastSavedSnapshotRef.current) return;
-    lastSavedSnapshotRef.current = currentSnapshot;
+    // 保存済みスナップショットと同じ（例：タブを切り替えただけ、または編集して元に戻した）ならタイマーを止める
+    if (currentSnapshot === lastSavedSnapshotRef.current) {
+      clearAutosaveTimers();
+      hasUnsavedChangesRef.current = false;
+      if (!isSavingRef.current) setSaveStatus("saved");
+      return;
+    }
 
-    setSaveStatus("saving");
-    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    hasUnsavedChangesRef.current = true;
+    if (!isSavingRef.current) {
+      setSaveStatus("pending");
+    }
 
-    autosaveTimerRef.current = setTimeout(async () => {
-      try {
-        const { error } = await supabase.from("tournaments").upsert({
-            id: tournamentId,
-            name: tournamentName,
-            data: {
-              tabs,
-              activeTabId: activeTabIdRef.current,
-              tournamentName,
-              minIntervalThreshold,
-              editPassword: savedPassword
-            },
-            updated_at: new Date().toISOString()
-          });
-        if (error) setSaveStatus("error");
-        else setSaveStatus("saved");
-      } catch (e) {
-        setSaveStatus("error");
+    // 編集のたびに3秒タイマーをリセットする
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+    }
+    autosaveTimerRef.current = setTimeout(() => {
+      flushSaveToSupabase();
+    }, AUTOSAVE_DEBOUNCE_MS);
+
+    // 連続編集が続いても最大30秒で一度保存を走らせる上限タイマー（未セット時のみ起動）
+    if (!maxWaitTimerRef.current) {
+      maxWaitTimerRef.current = setTimeout(() => {
+        maxWaitTimerRef.current = null;
+        flushSaveToSupabase();
+      }, AUTOSAVE_MAX_WAIT_MS);
+    }
+  }, [tabs, tournamentName, minIntervalThreshold, isLoaded, isEditable, tournamentId, savedPassword, clearAutosaveTimers, flushSaveToSupabase]);
+
+  // 3-C. 別タブ・別アプリへ画面を切り替えた際（非表示時）やアンマウント時の自動フラッシュ保存（※確認ダイアログなし）
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden" && hasUnsavedChangesRef.current) {
+        flushSaveToSupabase();
       }
-    }, 500);
-  }, [tabs, tournamentName, minIntervalThreshold, isLoaded, isEditable, tournamentId, savedPassword]);
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      clearAutosaveTimers();
+    };
+  }, [flushSaveToSupabase, clearAutosaveTimers]);
 
   useEffect(() => {
     const handleClickOutside = () => setContextMenu((prev) => ({ ...prev, visible: false }));
@@ -751,7 +890,6 @@ export default function EditorPage() {
     return tabs.filter((t) => (t.date || "").trim() === selectedDateFilter);
   }, [tabs, selectedDateFilter]);
 
-  // 選択中の日付フィルターに該当するタブがなくなった場合は「すべて」に戻す
   useEffect(() => {
     if (selectedDateFilter === "ALL") return;
     if (selectedDateFilter === "UNSET" && datelessTabCount === 0) {
@@ -763,24 +901,20 @@ export default function EditorPage() {
     }
   }, [availableDates, datelessTabCount, selectedDateFilter]);
 
-  // activeTabId が万が一どのタブにも一致しない場合のフォールバック
   useEffect(() => {
     if (isLoaded && tabs.length > 0 && !tabs.some((t) => t.id === activeTabId)) {
       setActiveTabId(tabs[0].id);
     }
   }, [isLoaded, tabs, activeTabId]);
 
-  // タブ切り替え時に個別メタ編集パネルを閉じる
   useEffect(() => {
     setIsEditingTabMeta(false);
   }, [activeTabId]);
 
-  // 一括設定モーダル用のリアルタイム解析結果
   const parsedBulkResult = useMemo(() => parseBulkCompetitionsTSV(bulkPasteText), [bulkPasteText]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId);
 
-  // 現在開いている競技の有効エントリー数（選手名または馬名が入力されている行数）
   const activeTabEntryCount = useMemo(() => {
     if (!activeTab) return 0;
     return activeTab.rows.filter(
@@ -800,8 +934,12 @@ export default function EditorPage() {
     }
   };
 
-  const handleToggleMode = () => {
+  const handleToggleMode = async () => {
     if (isEditable) {
+      // 編集モードを終了する際、未保存の変更があれば先に即座に保存する
+      if (hasUnsavedChangesRef.current) {
+        await flushSaveToSupabase();
+      }
       setIsEditable(false);
       setIsEditingTabMeta(false);
       sessionStorage.removeItem(`eq_auth_${tournamentId}`);
@@ -809,6 +947,13 @@ export default function EditorPage() {
       if (!savedPassword) setIsEditable(true);
       else setIsAuthModalOpen(true);
     }
+  };
+
+  const handleNavigateHome = async () => {
+    if (hasUnsavedChangesRef.current) {
+      await flushSaveToSupabase();
+    }
+    window.location.href = "/";
   };
 
   const closeModal = () => setModal((prev) => ({ ...prev, isOpen: false }));
@@ -831,7 +976,6 @@ export default function EditorPage() {
     }
   };
 
-  // 日付フィルター切り替え（表示外になる場合はその日の先頭タブへ自動移動）
   const handleSelectDateFilter = (filterValue: string) => {
     setSelectedDateFilter(filterValue);
     let nextVisible = tabs;
@@ -873,7 +1017,6 @@ export default function EditorPage() {
     setTabs(tabs.map((t) => (t.id === activeTabId ? { ...t, ...fields } : t)));
   };
 
-  // 競技一括設定の反映処理
   const handleApplyBulkCompetitions = () => {
     if (!isEditable || parsedBulkResult.items.length === 0) return;
 
@@ -891,7 +1034,6 @@ export default function EditorPage() {
         setSelectedDateFilter("ALL");
         setActiveTabId(newTabs[0].id);
       } else {
-        // マージモード：同名の既存タブがあれば出番データを維持して順序・メタ情報を更新
         const usedIds = new Set<string>();
         const mergedFromPaste: TabData[] = parsedBulkResult.items.map((item) => {
           const existing = tabs.find(
@@ -917,7 +1059,6 @@ export default function EditorPage() {
           };
         });
 
-        // 貼り付けリストに含まれなかった既存タブのうち、すでに出番データが入っているタブは末尾に保護して残す
         const remainingWithData = tabs.filter((t) => {
           if (usedIds.has(t.id)) return false;
           const hasAnyCellData = t.rows.some((r) => r.values.some((v) => (v || "").trim() !== ""));
@@ -1408,7 +1549,7 @@ export default function EditorPage() {
         {/* ヘッダー＆コントロール */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 mb-2 bg-white px-3.5 py-2.5 rounded-xl shadow-sm border border-slate-200 shrink-0">
           <div className="flex items-center gap-2.5 flex-1 min-w-[280px]">
-            <div className="flex items-center gap-1.5 shrink-0 cursor-pointer" onClick={() => window.location.href="/"}>
+            <div className="flex items-center gap-1.5 shrink-0 cursor-pointer" onClick={handleNavigateHome}>
               <span className="text-xl" role="img" aria-label="horse">🐴</span>
               <h1 className="text-base font-bold tracking-tight text-slate-800 shrink-0">Order List Helper</h1>
             </div>
@@ -1422,12 +1563,30 @@ export default function EditorPage() {
             />
           </div>
 
-          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium bg-slate-50 border border-slate-200 text-slate-600 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (isEditable && (saveStatus === "pending" || saveStatus === "error")) {
+                flushSaveToSupabase();
+              }
+            }}
+            title={
+              saveStatus === "pending"
+                ? "入力が止まってから3秒後に自動保存されます（クリックで今すぐ保存）"
+                : saveStatus === "error"
+                ? "クリックして再保存を試行"
+                : undefined
+            }
+            className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium bg-slate-50 border border-slate-200 text-slate-600 shrink-0 ${
+              isEditable && (saveStatus === "pending" || saveStatus === "error") ? "cursor-pointer hover:bg-slate-100" : "cursor-default"
+            }`}
+          >
+            {saveStatus === "pending" && <><Clock size={12} className="text-amber-500" /><span className="text-amber-700">未保存 (自動保存待機)</span></>}
             {saveStatus === "saving" && <><RefreshCw size={12} className="animate-spin text-amber-500" /><span className="text-amber-600">保存中...</span></>}
             {saveStatus === "saved" && <><Cloud size={13} className="text-emerald-500" /><span className="text-emerald-700">クラウド同期済</span></>}
             {saveStatus === "offline" && <><CloudOff size={13} className="text-slate-400" /><span className="text-slate-500">ローカル保存</span></>}
-            {saveStatus === "error" && <><AlertTriangle size={13} className="text-red-500" /><span className="text-red-600">保存エラー</span></>}
-          </div>
+            {saveStatus === "error" && <><AlertTriangle size={13} className="text-red-500" /><span className="text-red-600">保存エラー (再試行)</span></>}
+          </button>
 
           <div className="relative min-w-[160px] sm:min-w-[200px] flex-1 max-w-xs">
             <div className="relative flex items-center">
@@ -1647,7 +1806,7 @@ export default function EditorPage() {
             )}
           </div>
 
-          {/* スクロール可能な表領域（ホバーカッコの座標基準を維持するため tableWrapperRef はここ） */}
+          {/* スクロール可能な表領域 */}
           <div ref={tableWrapperRef} className="flex-1 min-h-0 overflow-auto relative z-0">
             <table className="w-full min-w-[960px] border-collapse table-fixed relative">
               <colgroup>
