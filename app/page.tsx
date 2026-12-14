@@ -13,7 +13,7 @@ const supabase = (supabaseUrl && supabaseAnonKey) ? createClient(supabaseUrl, su
 const createEmptyRows = (count: number) =>
   Array.from({ length: count }, () => ({
     id: crypto.randomUUID(),
-    values: Array(7).fill(""),
+    values: Array(8).fill(""),
   }));
 
 export default function WelcomePage() {
