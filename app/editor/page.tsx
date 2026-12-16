@@ -8,8 +8,9 @@ import {
   Plus, Download, Upload, Trash2, GripVertical, ListOrdered, Copy, Check, 
   ArrowUpToLine, Eraser, ChevronLeft, ChevronRight, AlertTriangle, Info, Search, 
   ExternalLink, X, Clock, FileSpreadsheet, SlidersHorizontal, CheckCircle2,
-  Share2, Cloud, CloudOff, RefreshCw, Lock, Unlock, Calendar, Layers, Pencil
+  Share2, Cloud, CloudOff, RefreshCw, Lock, Unlock, Calendar, Layers, Pencil, QrCode
 } from "lucide-react";
+import { QRCodeSVG } from "qrcode.react";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
 // ――― Supabase クライアント初期化 ―――
@@ -501,8 +502,12 @@ export default function EditorPage() {
 
   const [isLoaded, setIsLoaded] = useState(false);
   const [isCopied, setIsCopied] = useState(false);
-  const [isShareCopied, setIsShareCopied] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"saved" | "pending" | "saving" | "error" | "offline">("saved");
+
+  // 共有＆QRコードモーダル用ステート
+  const [isShareModalOpen, setIsShareModalOpen] = useState<boolean>(false);
+  const [isShareCopied, setIsShareCopied] = useState<boolean>(false);
+  const [shareWithCurrentTab, setShareWithCurrentTab] = useState<boolean>(false);
 
   // 日付フィルター＆競技一括設定・個別メタ編集ステート
   const [selectedDateFilter, setSelectedDateFilter] = useState<string>("ALL");
@@ -521,7 +526,6 @@ export default function EditorPage() {
   const [isAnalyzerOpen, setIsAnalyzerOpen] = useState<boolean>(false);
 
   // ――― エコーバック防止＆上限つきデバウンス保存用の参照 ―――
-  // ※ useRefのみを使用し、描画結果（SSR/Hydration）に一切影響を与えない安全な設計
   const clientIdRef = useRef<string>("");
   useEffect(() => {
     clientIdRef.current = crypto.randomUUID();
@@ -534,7 +538,6 @@ export default function EditorPage() {
   const isSavingRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>("");
 
-  // タイマー発火時やタブ離脱時に常に最新のステートを参照するためのRef
   const latestStateRef = useRef({
     tournamentId: "",
     tournamentName: "",
@@ -588,6 +591,18 @@ export default function EditorPage() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
+  // 閲覧モード用の共有URL生成（?id=...&mode=view [&tab=...]）
+  const shareUrl = useMemo(() => {
+    if (!isLoaded || typeof window === "undefined" || !tournamentId) return "";
+    const url = new URL("/editor", window.location.origin);
+    url.searchParams.set("id", tournamentId);
+    url.searchParams.set("mode", "view");
+    if (shareWithCurrentTab && activeTabId) {
+      url.searchParams.set("tab", activeTabId);
+    }
+    return url.toString();
+  }, [isLoaded, tournamentId, shareWithCurrentTab, activeTabId]);
+
   // タイマー解除ヘルパー
   const clearAutosaveTimers = useCallback(() => {
     if (autosaveTimerRef.current) {
@@ -600,7 +615,7 @@ export default function EditorPage() {
     }
   }, []);
 
-  // DBへの保存実行本体（デバウンス満了・30秒上限満了・編集終了・画面切替時に呼ばれる）
+  // DBへの保存実行本体
   const flushSaveToSupabase = useCallback(async () => {
     clearAutosaveTimers();
 
@@ -633,7 +648,7 @@ export default function EditorPage() {
           tournamentName: state.tournamentName,
           minIntervalThreshold: state.minIntervalThreshold,
           editPassword: state.savedPassword,
-          lastUpdatedBy: clientIdRef.current, // 自分の保存エコー識別用
+          lastUpdatedBy: clientIdRef.current,
         },
         updated_at: new Date().toISOString(),
       });
@@ -643,7 +658,6 @@ export default function EditorPage() {
       } else {
         lastSavedSnapshotRef.current = snapshotToSave;
 
-        // 保存通信中にさらにユーザーの手元のデータが進んでいた場合は、再度3秒タイマーを予約する
         const latestNow = latestStateRef.current;
         const latestSnapshot = JSON.stringify({
           tabs: latestNow.tabs,
@@ -675,6 +689,8 @@ export default function EditorPage() {
     const initData = async () => {
       const urlParams = new URLSearchParams(window.location.search);
       const currentId = urlParams.get("id");
+      const requestedMode = urlParams.get("mode"); // "view" なら閲覧モードで開く
+      const requestedTab = urlParams.get("tab");   // 指定があればそのタブを初期表示
 
       if (!currentId) {
         window.location.href = "/";
@@ -684,14 +700,18 @@ export default function EditorPage() {
 
       if (!supabase) {
         setSaveStatus("offline");
-        setIsEditable(true);
+        setIsEditable(requestedMode !== "view");
         const saved = localStorage.getItem("equestrian-data-v3");
         if (saved) {
           try {
             const parsed = JSON.parse(saved);
             const normalized = normalizeTabs(parsed.tabs);
             setTabs(normalized);
-            setActiveTabId(parsed.activeTabId || (normalized[0]?.id || ""));
+            const targetTabId =
+              requestedTab && normalized.some((t) => t.id === requestedTab)
+                ? requestedTab
+                : parsed.activeTabId || (normalized[0]?.id || "");
+            setActiveTabId(targetTabId);
             setTournamentName(parsed.tournamentName || "");
             if (parsed.minIntervalThreshold !== undefined) setMinIntervalThreshold(parsed.minIntervalThreshold);
           } catch (e) { console.error(e); }
@@ -721,7 +741,11 @@ export default function EditorPage() {
 
           setTournamentName(loadedName);
           setTabs(loadedTabs);
-          setActiveTabId(payload.activeTabId || (loadedTabs[0]?.id || ""));
+          const targetTabId =
+            requestedTab && loadedTabs.some((t) => t.id === requestedTab)
+              ? requestedTab
+              : payload.activeTabId || (loadedTabs[0]?.id || "");
+          setActiveTabId(targetTabId);
           setMinIntervalThreshold(loadedThreshold);
           setSavedPassword(dbPassword);
 
@@ -733,7 +757,10 @@ export default function EditorPage() {
           });
 
           const sessionPw = sessionStorage.getItem(`eq_auth_${currentId}`);
-          if (dbPassword === "" || sessionPw === dbPassword) {
+          // QRコード・共有URL（mode=view）から開いた場合は強制的に閲覧モードで開始
+          if (requestedMode === "view") {
+            setIsEditable(false);
+          } else if (dbPassword === "" || sessionPw === dbPassword) {
             setIsEditable(true);
           } else {
             setIsEditable(false);
@@ -764,12 +791,10 @@ export default function EditorPage() {
           if (payload.new && payload.new.data) {
             const remoteData = payload.new.data;
 
-            // ★重要1: 自分自身が送信した保存の跳ね返り（エコー）なら完全に無視する
             if (remoteData.lastUpdatedBy && remoteData.lastUpdatedBy === clientIdRef.current) {
               return;
             }
 
-            // ★重要2: 自分が編集モードで未保存の入力中、または保存通信中の場合も古いデータでの上書きを防ぐ
             if (latestStateRef.current.isEditable && (hasUnsavedChangesRef.current || isSavingRef.current)) {
               return;
             }
@@ -821,7 +846,6 @@ export default function EditorPage() {
       savedPassword,
     });
 
-    // 保存済みスナップショットと同じ（例：タブを切り替えただけ、または編集して元に戻した）ならタイマーを止める
     if (currentSnapshot === lastSavedSnapshotRef.current) {
       clearAutosaveTimers();
       hasUnsavedChangesRef.current = false;
@@ -834,7 +858,6 @@ export default function EditorPage() {
       setSaveStatus("pending");
     }
 
-    // 編集のたびに3秒タイマーをリセットする
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current);
     }
@@ -842,7 +865,6 @@ export default function EditorPage() {
       flushSaveToSupabase();
     }, AUTOSAVE_DEBOUNCE_MS);
 
-    // 連続編集が続いても最大30秒で一度保存を走らせる上限タイマー（未セット時のみ起動）
     if (!maxWaitTimerRef.current) {
       maxWaitTimerRef.current = setTimeout(() => {
         maxWaitTimerRef.current = null;
@@ -851,7 +873,7 @@ export default function EditorPage() {
     }
   }, [tabs, tournamentName, minIntervalThreshold, isLoaded, isEditable, tournamentId, savedPassword, clearAutosaveTimers, flushSaveToSupabase]);
 
-  // 3-C. 別タブ・別アプリへ画面を切り替えた際（非表示時）やアンマウント時の自動フラッシュ保存（※確認ダイアログなし）
+  // 3-C. 別タブ・別アプリへ画面を切り替えた際の自動フラッシュ保存
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden" && hasUnsavedChangesRef.current) {
@@ -936,7 +958,6 @@ export default function EditorPage() {
 
   const handleToggleMode = async () => {
     if (isEditable) {
-      // 編集モードを終了する際、未保存の変更があれば先に即座に保存する
       if (hasUnsavedChangesRef.current) {
         await flushSaveToSupabase();
       }
@@ -967,8 +988,9 @@ export default function EditorPage() {
   };
 
   const copyShareUrl = async () => {
+    if (!shareUrl) return;
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      await navigator.clipboard.writeText(shareUrl);
       setIsShareCopied(true);
       setTimeout(() => setIsShareCopied(false), 2000);
     } catch (e) {
@@ -1633,8 +1655,16 @@ export default function EditorPage() {
             </button>
 
             {supabase && (
-              <button onClick={copyShareUrl} className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium text-xs transition-colors shadow-sm ${isShareCopied ? "bg-emerald-600 text-white" : "bg-emerald-50 border border-emerald-300 text-emerald-800 hover:bg-emerald-100"}`} title="この出番表の共有URLをコピー">
-                {isShareCopied ? <Check size={13} /> : <Share2 size={13} />}<span>{isShareCopied ? "URLコピー完了" : "共有URL"}</span>
+              <button
+                onClick={() => {
+                  setIsShareCopied(false);
+                  setIsShareModalOpen(true);
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold text-xs transition-colors shadow-sm bg-emerald-50 border border-emerald-300 text-emerald-800 hover:bg-emerald-100"
+                title="閲覧モード用のQRコード表示と共有URLのコピー"
+              >
+                <QrCode size={13} />
+                <span>共有 / QR</span>
               </button>
             )}
 
@@ -1865,6 +1895,106 @@ export default function EditorPage() {
               <button onClick={handleDeleteSingleRow} className="w-full text-left px-3.5 py-1.5 text-xs text-red-600 hover:bg-red-50 flex items-center gap-2 transition-colors"><Trash2 size={13} /> この行を削除</button>
             </>
           )}
+        </div>
+      )}
+
+      {/* 共有URL＆QRコード表示モーダル */}
+      {isShareModalOpen && (
+        <div className="fixed inset-0 z-[180] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Share2 size={18} className="text-emerald-400" />
+                <h3 className="text-base font-bold">出番表の共有（閲覧モード）</h3>
+              </div>
+              <button onClick={() => setIsShareModalOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 bg-slate-50">
+              <div className="text-center">
+                <div className="text-sm font-bold text-slate-800 truncate">
+                  {tournamentName || "無題の大会"}
+                </div>
+                {shareWithCurrentTab && (
+                  <div className="text-xs font-semibold text-emerald-700 mt-0.5 truncate">
+                    初期表示タブ: {activeFormalTitle || activeTab.name}
+                  </div>
+                )}
+                <p className="text-xs text-slate-500 mt-1">
+                  スマートフォンのカメラでQRコードを読み取ると、閲覧専用モードで出番表を開けます。
+                </p>
+              </div>
+
+              {/* QRコード描画ボックス */}
+              <div className="flex justify-center">
+                <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+                  {shareUrl && (
+                    <QRCodeSVG
+                      value={shareUrl}
+                      size={192}
+                      level="M"
+                      bgColor="#ffffff"
+                      fgColor="#0f172a"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* 開くタブの指定オプション */}
+              <label className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-3 py-2 cursor-pointer hover:bg-slate-50 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={shareWithCurrentTab}
+                  onChange={(e) => {
+                    setShareWithCurrentTab(e.target.checked);
+                    setIsShareCopied(false);
+                  }}
+                  className="accent-emerald-600 rounded"
+                />
+                <span className="text-xs text-slate-700 font-medium">
+                  現在開いている競技（<span className="font-bold text-emerald-800">{activeTab.name}</span>）を初期表示にする
+                </span>
+              </label>
+
+              {/* 共有URLテキスト＆コピーボタン */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                  閲覧専用URL
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    readOnly
+                    value={shareUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="flex-1 text-xs font-mono text-slate-600 bg-white border border-slate-300 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <button
+                    onClick={copyShareUrl}
+                    className={`shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors shadow-sm ${
+                      isShareCopied
+                        ? "bg-emerald-600 text-white"
+                        : "bg-slate-800 hover:bg-slate-900 text-white"
+                    }`}
+                  >
+                    {isShareCopied ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{isShareCopied ? "コピー完了" : "URLをコピー"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-white border-t border-slate-200 flex justify-end">
+              <button
+                onClick={() => setIsShareModalOpen(false)}
+                className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-semibold transition-colors"
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
