@@ -8,7 +8,7 @@ import {
   Plus, Download, Upload, Trash2, GripVertical, ListOrdered, Copy, Check, 
   ArrowUpToLine, Eraser, ChevronLeft, ChevronRight, AlertTriangle, Info, Search, 
   ExternalLink, X, Clock, FileSpreadsheet, SlidersHorizontal, CheckCircle2,
-  Share2, Cloud, CloudOff, RefreshCw, Lock, Unlock, Calendar, Layers, Pencil, QrCode
+  Share2, Cloud, CloudOff, RefreshCw, Lock, Unlock, Calendar, Layers, Pencil, QrCode, Printer
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
@@ -61,6 +61,7 @@ type TabData = {
   id: string;
   name: string;              // 短縮名（タブ表示名: 例 "#1_90"）
   date?: string;             // 日付（例 "2026/12/18"）
+  startTime?: string;        // 競技開始時刻・日時補足（例 "9:00"）
   fullName?: string;         // 競技名（例 "第1競技 標準障害90"）
   entryDisplayName?: string; // エントリー表示名（例 "【12/18(金)】第1競技 標準障害90"）
   rows: RowData[];
@@ -70,6 +71,7 @@ type SearchResult = { tabId: string; tabName: string; rowIndex: number; row: Row
 type ParsedCompetition = {
   shortName: string;
   date: string;
+  startTime: string;
   fullName: string;
   entryDisplayName: string;
 };
@@ -132,6 +134,70 @@ const formatDateLabel = (dateStr: string): string => {
   return dateStr;
 };
 
+// PDF出力用の日本語日付フォーマット（例: "2026/12/18" -> "2026年12月18日(金)"）
+const formatFullJapaneseDate = (dateStr: string): string => {
+  const m = (dateStr || "").trim().match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+  if (m) {
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const dt = new Date(year, month - 1, day);
+    const dow = ["日", "月", "火", "水", "木", "金", "土"][dt.getDay()];
+    return `${year}年${month}月${day}日(${dow})`;
+  }
+  return dateStr;
+};
+
+// HTMLエスケープ（PDF描画用）
+const escapeHtml = (str: string): string =>
+  (str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+// タブ内の有効エントリー件数をカウント（選手名または馬名が入力されている行）
+const countTabEntries = (tab: TabData): number =>
+  tab.rows.filter(
+    (r) => (r.values[2] || "").trim() !== "" || (r.values[4] || "").trim() !== ""
+  ).length;
+
+// PDF印刷対象となる行リストを抽出（出番振り直し後の末尾空行を除外しつつ、途中の空行は維持）
+const getPrintableRows = (tab: TabData): RowData[] => {
+  let lastIdx = -1;
+  for (let i = tab.rows.length - 1; i >= 0; i--) {
+    const vals = tab.rows[i].values;
+    const hasContent =
+      (vals[2] || "").trim() !== "" ||
+      (vals[3] || "").trim() !== "" ||
+      (vals[4] || "").trim() !== "" ||
+      (vals[5] || "").trim() !== "" ||
+      (vals[6] || "").trim() !== "" ||
+      (vals[7] || "").trim() !== "";
+    if (hasContent) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (lastIdx === -1) return [];
+  return tab.rows.slice(0, lastIdx + 1);
+};
+
+// タブ内の備考列に入力があるかどうかを判定
+const tabHasRemarks = (tab: TabData): boolean =>
+  getPrintableRows(tab).some((r) => (r.values[7] || "").trim() !== "");
+
+// PDF用の競技名テキスト整形（日付が別途表示される場合、先頭の「【12/18(金)】」等の重複を除去）
+const getCleanCompetitionTitle = (tab: TabData): string => {
+  const raw = (tab.fullName || tab.entryDisplayName || tab.name || "").trim();
+  if (tab.date && tab.date.trim() !== "") {
+    const stripped = raw.replace(/^【\s*\d{1,2}\/\d{1,2}[^】]*】\s*/, "").trim();
+    return stripped || raw;
+  }
+  return raw;
+};
+
 // ExcelのTSV貼り付けテキストから競技設定リストを解析する
 const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; skippedCount: number } => {
   if (!text.trim()) return { items: [], skippedCount: 0 };
@@ -145,11 +211,11 @@ const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; s
 
   let startIdx = 0;
   let dateIdx = -1;
+  let timeIdx = -1;
   let entryIdx = -1;
   let nameIdx = -1;
   let shortIdx = -1;
 
-  // 1行目が見出し行かどうか判定
   const firstRow = rows[0];
   const hasHeader = firstRow.some((cell) =>
     ["短縮名", "競技名", "エントリー表示名", "日付"].includes(cell)
@@ -158,6 +224,7 @@ const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; s
   if (hasHeader) {
     startIdx = 1;
     dateIdx = firstRow.findIndex((c) => c === "日付" || c.includes("日付"));
+    timeIdx = firstRow.findIndex((c) => c.includes("開始時刻") || c === "時刻" || c === "開始時間");
     entryIdx = firstRow.findIndex((c) => c.includes("エントリー表示名"));
     nameIdx = firstRow.findIndex((c) => c === "競技名");
     shortIdx = firstRow.findIndex((c) => c.includes("短縮名"));
@@ -208,12 +275,14 @@ const parseBulkCompetitionsTSV = (text: string): { items: ParsedCompetition[]; s
       continue;
     }
     const rawDate = dateIdx >= 0 && dateIdx < cols.length ? cols[dateIdx] : "";
+    const startTime = timeIdx >= 0 && timeIdx < cols.length ? cols[timeIdx] : "";
     const entryDisplayName = entryIdx >= 0 && entryIdx < cols.length ? cols[entryIdx] : "";
     const fullName = nameIdx >= 0 && nameIdx < cols.length ? cols[nameIdx] : "";
 
     items.push({
       shortName,
       date: normalizeDateStr(rawDate),
+      startTime,
       fullName,
       entryDisplayName,
     });
@@ -509,6 +578,15 @@ export default function EditorPage() {
   const [isShareCopied, setIsShareCopied] = useState<boolean>(false);
   const [shareWithCurrentTab, setShareWithCurrentTab] = useState<boolean>(false);
 
+  // 公開用PDF出力モーダル用ステート
+  const [isPdfModalOpen, setIsPdfModalOpen] = useState<boolean>(false);
+  const [pdfSelectedTabIds, setPdfSelectedTabIds] = useState<string[]>([]);
+  const [pdfEditionLabel, setPdfEditionLabel] = useState<string>("");
+  const [pdfRemarkMode, setPdfRemarkMode] = useState<"auto" | "show" | "hide">("auto");
+  const [pdfRemarkOverrides, setPdfRemarkOverrides] = useState<Record<string, "show" | "hide">>({});
+  const [pdfShowRegNumbers, setPdfShowRegNumbers] = useState<boolean>(true);
+  const [pdfMinEntriesFilter, setPdfMinEntriesFilter] = useState<number>(1);
+
   // 日付フィルター＆競技一括設定・個別メタ編集ステート
   const [selectedDateFilter, setSelectedDateFilter] = useState<string>("ALL");
   const [isBulkSetupOpen, setIsBulkSetupOpen] = useState<boolean>(false);
@@ -603,6 +681,55 @@ export default function EditorPage() {
     return url.toString();
   }, [isLoaded, tournamentId, shareWithCurrentTab, activeTabId]);
 
+  // PDFモーダル用：日付ごとに競技をグルーピングした一覧とメタ情報
+  const pdfGroupedTabs = useMemo(() => {
+    const groupsMap = new Map<string, { dateKey: string; label: string; items: { tab: TabData; entryCount: number; hasRemarkData: boolean }[] }>();
+    const dateOrder: string[] = [];
+
+    // 日付順（未設定は末尾）、同じ日付内は現在のタブ順を維持
+    const sortedDates = Array.from(
+      new Set(tabs.map((t) => (t.date || "").trim()).filter((d) => d !== ""))
+    ).sort();
+
+    sortedDates.forEach((d) => {
+      dateOrder.push(d);
+      groupsMap.set(d, { dateKey: d, label: formatFullJapaneseDate(d), items: [] });
+    });
+
+    const hasUnset = tabs.some((t) => !(t.date || "").trim());
+    if (hasUnset) {
+      dateOrder.push("__UNSET__");
+      groupsMap.set("__UNSET__", { dateKey: "__UNSET__", label: "日付未設定の競技", items: [] });
+    }
+
+    tabs.forEach((tab) => {
+      const key = (tab.date || "").trim() || "__UNSET__";
+      const group = groupsMap.get(key);
+      if (group) {
+        group.items.push({
+          tab,
+          entryCount: countTabEntries(tab),
+          hasRemarkData: tabHasRemarks(tab),
+        });
+      }
+    });
+
+    return dateOrder.map((k) => groupsMap.get(k)!).filter(Boolean);
+  }, [tabs]);
+
+  // 各タブで実際にPDFに備考列を表示するかどうかの解決ヘルパー
+  const shouldShowRemarkForTab = useCallback(
+    (tab: TabData, hasRemarkData?: boolean): boolean => {
+      const override = pdfRemarkOverrides[tab.id];
+      if (override === "show") return true;
+      if (override === "hide") return false;
+      if (pdfRemarkMode === "show") return true;
+      if (pdfRemarkMode === "hide") return false;
+      return hasRemarkData !== undefined ? hasRemarkData : tabHasRemarks(tab);
+    },
+    [pdfRemarkMode, pdfRemarkOverrides]
+  );
+
   // タイマー解除ヘルパー
   const clearAutosaveTimers = useCallback(() => {
     if (autosaveTimerRef.current) {
@@ -689,8 +816,8 @@ export default function EditorPage() {
     const initData = async () => {
       const urlParams = new URLSearchParams(window.location.search);
       const currentId = urlParams.get("id");
-      const requestedMode = urlParams.get("mode"); // "view" なら閲覧モードで開く
-      const requestedTab = urlParams.get("tab");   // 指定があればそのタブを初期表示
+      const requestedMode = urlParams.get("mode");
+      const requestedTab = urlParams.get("tab");
 
       if (!currentId) {
         window.location.href = "/";
@@ -757,7 +884,6 @@ export default function EditorPage() {
           });
 
           const sessionPw = sessionStorage.getItem(`eq_auth_${currentId}`);
-          // QRコード・共有URL（mode=view）から開いた場合は強制的に閲覧モードで開始
           if (requestedMode === "view") {
             setIsEditable(false);
           } else if (dbPassword === "" || sessionPw === dbPassword) {
@@ -939,9 +1065,7 @@ export default function EditorPage() {
 
   const activeTabEntryCount = useMemo(() => {
     if (!activeTab) return 0;
-    return activeTab.rows.filter(
-      (r) => (r.values[2] || "").trim() !== "" || (r.values[4] || "").trim() !== ""
-    ).length;
+    return countTabEntries(activeTab);
   }, [activeTab]);
 
   // 認証関連ハンドラー
@@ -1034,9 +1158,391 @@ export default function EditorPage() {
     setTabs(tabs.map((t) => (t.id === id ? { ...t, name } : t)));
   };
 
-  const updateActiveTabMeta = (fields: Partial<Pick<TabData, "date" | "fullName" | "entryDisplayName">>) => {
+  const updateTabMetaById = (tabId: string, fields: Partial<Pick<TabData, "date" | "startTime" | "fullName" | "entryDisplayName">>) => {
+    if (!isEditable) return;
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...fields } : t)));
+  };
+
+  const updateActiveTabMeta = (fields: Partial<Pick<TabData, "date" | "startTime" | "fullName" | "entryDisplayName">>) => {
     if (!isEditable || !activeTab) return;
-    setTabs(tabs.map((t) => (t.id === activeTabId ? { ...t, ...fields } : t)));
+    updateTabMetaById(activeTabId, fields);
+  };
+
+  // ――― PDF出力モーダル関連ハンドラー ―――
+  const handleOpenPdfModal = () => {
+    // すでに選択状態があり有効なタブが含まれていればそれを維持、初回はエントリー1件以上の競技（なければ現在のタブ）を自動選択
+    const validExisting = pdfSelectedTabIds.filter((id) => tabs.some((t) => t.id === id));
+    if (validExisting.length > 0) {
+      setPdfSelectedTabIds(validExisting);
+    } else {
+      const establishedIds = tabs.filter((t) => countTabEntries(t) >= 1).map((t) => t.id);
+      setPdfSelectedTabIds(establishedIds.length > 0 ? establishedIds : activeTabId ? [activeTabId] : []);
+    }
+    setIsPdfModalOpen(true);
+  };
+
+  const handleTogglePdfTab = (tabId: string) => {
+    setPdfSelectedTabIds((prev) =>
+      prev.includes(tabId) ? prev.filter((id) => id !== tabId) : [...prev, tabId]
+    );
+  };
+
+  const handleTogglePdfDateGroup = (groupTabIds: string[]) => {
+    const allSelected = groupTabIds.every((id) => pdfSelectedTabIds.includes(id));
+    if (allSelected) {
+      setPdfSelectedTabIds((prev) => prev.filter((id) => !groupTabIds.includes(id)));
+    } else {
+      setPdfSelectedTabIds((prev) => Array.from(new Set([...prev, ...groupTabIds])));
+    }
+  };
+
+  const handleSelectPdfByMinEntries = (minCount: number) => {
+    setPdfMinEntriesFilter(minCount);
+    const matched = tabs.filter((t) => countTabEntries(t) >= minCount).map((t) => t.id);
+    setPdfSelectedTabIds(matched);
+  };
+
+  const handleToggleRemarkOverride = (tab: TabData, hasRemarkData: boolean) => {
+    const currentlyShown = shouldShowRemarkForTab(tab, hasRemarkData);
+    setPdfRemarkOverrides((prev) => ({
+      ...prev,
+      [tab.id]: currentlyShown ? "hide" : "show",
+    }));
+  };
+
+  const handleFillCurrentTimestampEdition = () => {
+    const now = new Date();
+    const m = now.getMonth() + 1;
+    const d = now.getDate();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    setPdfEditionLabel(`${m}/${d} ${hh}:${mm}版`);
+  };
+
+  // A4縦・公開用出番表のHTML生成＆ブラウザ印刷/PDFダイアログ起動
+  const handleExecutePdfPrint = () => {
+    // 日付順・タブ順（pdfGroupedTabsの並び順）で選択された競技を抽出
+    const orderedSelectedTabs: TabData[] = [];
+    pdfGroupedTabs.forEach((group) => {
+      group.items.forEach(({ tab }) => {
+        if (pdfSelectedTabIds.includes(tab.id)) {
+          orderedSelectedTabs.push(tab);
+        }
+      });
+    });
+
+    if (orderedSelectedTabs.length === 0) {
+      showAlert("出力対象エラー", "PDFに出力する競技を1つ以上チェックしてください。");
+      return;
+    }
+
+    const safeTournamentName = escapeHtml(tournamentName.trim() || "");
+    const safeEdition = escapeHtml(pdfEditionLabel.trim());
+
+    const sectionsHtml = orderedSelectedTabs
+      .map((tab) => {
+        const printableRows = getPrintableRows(tab);
+        const entryCount = countTabEntries(tab);
+        const showRemark = shouldShowRemarkForTab(tab);
+        const compTitle = escapeHtml(getCleanCompetitionTitle(tab));
+
+        const datePart = tab.date ? formatFullJapaneseDate(tab.date) : "";
+        const timePart = (tab.startTime || "").trim();
+        const dateTimeDisplay = [datePart, timePart].filter(Boolean).join("  ");
+
+        // 列定義とA4縦(約190mm幅)に最適化した列幅配分
+        const cols: { index: number; label: string; width: string; align: "left" | "center" }[] = [];
+        if (pdfShowRegNumbers && showRemark) {
+          cols.push(
+            { index: 0, label: "OP", width: "4.5%", align: "center" },
+            { index: 1, label: "出番", width: "5.5%", align: "center" },
+            { index: 2, label: "選手名", width: "18%", align: "left" },
+            { index: 3, label: "会員番号", width: "9%", align: "center" },
+            { index: 4, label: "馬名", width: "20%", align: "left" },
+            { index: 5, label: "登録番号", width: "9%", align: "center" },
+            { index: 6, label: "所属", width: "20%", align: "left" },
+            { index: 7, label: "備考", width: "14%", align: "left" }
+          );
+        } else if (pdfShowRegNumbers && !showRemark) {
+          cols.push(
+            { index: 0, label: "OP", width: "5%", align: "center" },
+            { index: 1, label: "出番", width: "6%", align: "center" },
+            { index: 2, label: "選手名", width: "21%", align: "left" },
+            { index: 3, label: "会員番号", width: "9.5%", align: "center" },
+            { index: 4, label: "馬名", width: "23%", align: "left" },
+            { index: 5, label: "登録番号", width: "9.5%", align: "center" },
+            { index: 6, label: "所属", width: "26%", align: "left" }
+          );
+        } else if (!pdfShowRegNumbers && showRemark) {
+          cols.push(
+            { index: 0, label: "OP", width: "5%", align: "center" },
+            { index: 1, label: "出番", width: "6.5%", align: "center" },
+            { index: 2, label: "選手名", width: "22%", align: "left" },
+            { index: 4, label: "馬名", width: "24.5%", align: "left" },
+            { index: 6, label: "所属", width: "25%", align: "left" },
+            { index: 7, label: "備考", width: "17%", align: "left" }
+          );
+        } else {
+          cols.push(
+            { index: 0, label: "OP", width: "5.5%", align: "center" },
+            { index: 1, label: "出番", width: "7%", align: "center" },
+            { index: 2, label: "選手名", width: "26.5%", align: "left" },
+            { index: 4, label: "馬名", width: "29%", align: "left" },
+            { index: 6, label: "所属", width: "32%", align: "left" }
+          );
+        }
+
+        const colgroupHtml = `<colgroup>${cols
+          .map((c) => `<col style="width:${c.width};" />`)
+          .join("")}</colgroup>`;
+
+        const theadHtml = `<thead><tr>${cols
+          .map(
+            (c) =>
+              `<th class="align-${c.align}">${escapeHtml(c.label)}</th>`
+          )
+          .join("")}</tr></thead>`;
+
+        const tbodyRowsHtml =
+          printableRows.length === 0
+            ? `<tr><td colspan="${cols.length}" class="empty-row">現在エントリーはありません</td></tr>`
+            : printableRows
+                .map((row) => {
+                  const cells = cols
+                    .map((c) => {
+                      const rawVal = (row.values[c.index] || "").trim();
+                      const extraClass =
+                        c.index === 1
+                          ? "order-cell"
+                          : c.index === 3 || c.index === 5
+                          ? "num-cell"
+                          : c.index === 2 || c.index === 4
+                          ? "name-cell"
+                          : "";
+                      return `<td class="align-${c.align} ${extraClass}">${escapeHtml(rawVal)}</td>`;
+                    })
+                    .join("");
+                  return `<tr>${cells}</tr>`;
+                })
+                .join("");
+
+        return `
+          <section class="comp-page">
+            <div class="header-top">
+              <div class="tournament-title">${safeTournamentName}</div>
+              ${
+                safeEdition
+                  ? `<div class="edition-badge">${safeEdition}</div>`
+                  : ""
+              }
+            </div>
+            <div class="header-main">
+              <h1 class="comp-title">${compTitle}</h1>
+              <div class="comp-meta">
+                ${
+                  dateTimeDisplay
+                    ? `<span class="meta-item">日時：<strong>${escapeHtml(dateTimeDisplay)}</strong></span>`
+                    : ""
+                }
+                <span class="meta-item">エントリー：<strong>${entryCount}</strong></span>
+              </div>
+            </div>
+            <table class="order-table">
+              ${colgroupHtml}
+              ${theadHtml}
+              <tbody>${tbodyRowsHtml}</tbody>
+            </table>
+          </section>
+        `;
+      })
+      .join("");
+
+    const fileTitleParts = [
+      tournamentName.trim() || "出番表",
+      orderedSelectedTabs.length === 1 ? orderedSelectedTabs[0].name : `出番表_${orderedSelectedTabs.length}競技`,
+      pdfEditionLabel.trim() ? pdfEditionLabel.trim().replace(/[\/\\:*?"<>|]/g, "-") : "",
+    ].filter(Boolean);
+    const pdfDocumentTitle = fileTitleParts.join("_");
+
+    const fullHtml = `<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(pdfDocumentTitle)}</title>
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 11mm 10mm 12mm 10mm;
+    }
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      color: #0f172a;
+      background: #ffffff;
+      font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "BIZ UDPGothic", "Yu Gothic", "Meiryo", sans-serif;
+      font-size: 9pt;
+      line-height: 1.35;
+    }
+    .comp-page {
+      page-break-after: always;
+      break-after: page;
+      width: 100%;
+    }
+    .comp-page:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+    .header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      min-height: 22px;
+      margin-bottom: 3px;
+    }
+    .tournament-title {
+      font-size: 10pt;
+      font-weight: 700;
+      color: #334155;
+      padding-top: 2px;
+    }
+    .edition-badge {
+      display: inline-block;
+      border: 2px solid #0f172a;
+      background-color: #fef3c7;
+      color: #0f172a;
+      font-size: 10.5pt;
+      font-weight: 800;
+      padding: 3px 11px;
+      border-radius: 4px;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+    .header-main {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 5px;
+      margin-bottom: 8px;
+    }
+    .comp-title {
+      margin: 0;
+      font-size: 15.5pt;
+      font-weight: 800;
+      color: #0f172a;
+      letter-spacing: 0.01em;
+    }
+    .comp-meta {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 9.5pt;
+      color: #1e293b;
+    }
+    .order-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    .order-table thead {
+      display: table-header-group;
+    }
+    .order-table tr {
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .order-table th {
+      background-color: #1e293b;
+      color: #ffffff;
+      font-size: 8.5pt;
+      font-weight: 700;
+      padding: 4.5px 5px;
+      border: 1px solid #1e293b;
+    }
+    .order-table td {
+      font-size: 8.8pt;
+      padding: 4px 5px;
+      border: 1px solid #cbd5e1;
+      vertical-align: middle;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+    }
+    .order-table tbody tr:nth-child(even) td {
+      background-color: #f8fafc;
+    }
+    .align-center {
+      text-align: center;
+    }
+    .align-left {
+      text-align: left;
+    }
+    .order-cell {
+      font-weight: 700;
+      font-size: 9.2pt;
+    }
+    .name-cell {
+      font-weight: 600;
+    }
+    .num-cell {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 8.3pt;
+      color: #334155;
+    }
+    .empty-row {
+      text-align: center;
+      padding: 18px !important;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  ${sectionsHtml}
+</body>
+</html>`;
+
+    let iframe = document.getElementById("order-list-pdf-iframe") as HTMLIFrameElement | null;
+    if (!iframe) {
+      iframe = document.createElement("iframe");
+      iframe.id = "order-list-pdf-iframe";
+      iframe.style.position = "fixed";
+      iframe.style.right = "0";
+      iframe.style.bottom = "0";
+      iframe.style.width = "0";
+      iframe.style.height = "0";
+      iframe.style.border = "0";
+      document.body.appendChild(iframe);
+    }
+
+    const doc = iframe.contentWindow?.document;
+    const printWin = iframe.contentWindow;
+    if (!doc || !printWin) {
+      showAlert("エラー", "PDF印刷プレビューの起動に失敗しました。");
+      return;
+    }
+
+    doc.open();
+    doc.write(fullHtml);
+    doc.close();
+
+    // PDF保存時のデフォルトファイル名として反映されるよう一時的にdocument.titleを設定
+    const originalTitle = document.title;
+    document.title = pdfDocumentTitle;
+
+    setTimeout(() => {
+      printWin.focus();
+      printWin.print();
+      setTimeout(() => {
+        document.title = originalTitle;
+      }, 1000);
+    }, 200);
   };
 
   const handleApplyBulkCompetitions = () => {
@@ -1048,6 +1554,7 @@ export default function EditorPage() {
           id: crypto.randomUUID(),
           name: item.shortName,
           date: item.date || undefined,
+          startTime: item.startTime || undefined,
           fullName: item.fullName || undefined,
           entryDisplayName: item.entryDisplayName || undefined,
           rows: createEmptyRows(100),
@@ -1067,6 +1574,7 @@ export default function EditorPage() {
               ...existing,
               name: item.shortName,
               date: item.date || existing.date,
+              startTime: item.startTime || existing.startTime,
               fullName: item.fullName || existing.fullName,
               entryDisplayName: item.entryDisplayName || existing.entryDisplayName,
             };
@@ -1075,6 +1583,7 @@ export default function EditorPage() {
             id: crypto.randomUUID(),
             name: item.shortName,
             date: item.date || undefined,
+            startTime: item.startTime || undefined,
             fullName: item.fullName || undefined,
             entryDisplayName: item.entryDisplayName || undefined,
             rows: createEmptyRows(100),
@@ -1675,6 +2184,13 @@ export default function EditorPage() {
 
             {isEditable && (
               <>
+                <button
+                  onClick={handleOpenPdfModal}
+                  className="flex items-center gap-1 bg-indigo-600 text-white px-2.5 py-1 rounded-lg hover:bg-indigo-700 transition-colors shadow-sm font-semibold text-xs"
+                  title="公開用の出番表PDF（A4縦）を作成・印刷します"
+                >
+                  <Printer size={13} /> PDF出力
+                </button>
                 <button onClick={exportCSV} className="flex items-center gap-1 bg-white border border-slate-300 text-slate-700 px-2 py-1 rounded-lg hover:bg-slate-50 transition-colors shadow-sm font-medium text-xs"><FileSpreadsheet size={13} className="text-emerald-600" /> CSV</button>
                 <button onClick={exportJSON} className="flex items-center gap-1 bg-white border border-slate-300 text-slate-700 px-2 py-1 rounded-lg hover:bg-slate-50 transition-colors shadow-sm font-medium text-xs"><Download size={13} /> 保存</button>
                 <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-1 bg-slate-700 text-white px-2.5 py-1 rounded-lg hover:bg-slate-800 transition-colors shadow-sm font-medium text-xs"><Upload size={13} /> 読込</button>
@@ -1791,6 +2307,11 @@ export default function EditorPage() {
                     {formatDateLabel(activeTab.date)}
                   </span>
                 )}
+                {activeTab.startTime && (
+                  <span className="px-2 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-semibold rounded shrink-0">
+                    {activeTab.startTime}
+                  </span>
+                )}
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-800 truncate">
                   {activeFormalTitle || activeTab.name}
                 </h2>
@@ -1811,15 +2332,25 @@ export default function EditorPage() {
             </div>
 
             {isEditable && isEditingTabMeta && (
-              <div className="mt-2 pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+              <div className="mt-2 pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
                 <div className="flex items-center gap-1.5">
-                  <label className="text-slate-500 font-semibold shrink-0 w-16">日付:</label>
+                  <label className="text-slate-500 font-semibold shrink-0 w-14">日付:</label>
                   <input
                     type="text"
                     placeholder="例: 2026/12/18"
                     value={activeTab.date || ""}
                     onChange={(e) => updateActiveTabMeta({ date: normalizeDateStr(e.target.value) })}
-                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white min-w-0"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label className="text-slate-500 font-semibold shrink-0 w-16">開始時刻:</label>
+                  <input
+                    type="text"
+                    placeholder="例: 9:00開始"
+                    value={activeTab.startTime || ""}
+                    onChange={(e) => updateActiveTabMeta({ startTime: e.target.value })}
+                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white min-w-0"
                   />
                 </div>
                 <div className="flex items-center gap-1.5 sm:col-span-2">
@@ -1829,7 +2360,7 @@ export default function EditorPage() {
                     placeholder="例: 【12/18(金)】第1競技 標準障害90"
                     value={activeTab.entryDisplayName ?? activeTab.fullName ?? ""}
                     onChange={(e) => updateActiveTabMeta({ entryDisplayName: e.target.value, fullName: e.target.value })}
-                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                    className="flex-1 border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white min-w-0"
                   />
                 </div>
               </div>
@@ -1898,6 +2429,294 @@ export default function EditorPage() {
         </div>
       )}
 
+      {/* 公開用PDF出力（A4縦）設定モーダル */}
+      {isPdfModalOpen && isEditable && (
+        <div className="fixed inset-0 z-[190] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Printer size={18} className="text-indigo-400" />
+                <h3 className="text-base font-bold">公開用出番表のPDF出力（A4縦）</h3>
+              </div>
+              <button onClick={() => setIsPdfModalOpen(false)} className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-slate-50">
+              {/* 1. 版表示＆列の表示設定 */}
+              <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3 shadow-sm">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {/* 更新版・日時ラベル */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      1. 版・更新日時の強調表示（任意）
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        placeholder="例: 12/17 17:00版 / 最終確定版"
+                        value={pdfEditionLabel}
+                        onChange={(e) => setPdfEditionLabel(e.target.value)}
+                        className="flex-1 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleFillCurrentTimestampEdition}
+                        className="shrink-0 px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 rounded-lg text-xs font-semibold transition-colors"
+                      >
+                        現在時刻を入力
+                      </button>
+                      {pdfEditionLabel && (
+                        <button
+                          type="button"
+                          onClick={() => setPdfEditionLabel("")}
+                          className="shrink-0 px-2 py-1.5 text-xs text-slate-400 hover:text-slate-600"
+                          title="クリア"
+                        >
+                          クリア
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      入力すると各競技ページの右上に目立つ枠付きバッジで印字されます。
+                    </p>
+                  </div>
+
+                  {/* 備考列・番号列の制御 */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      2. 「備考」列と番号列の表示設定
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <select
+                        value={pdfRemarkMode}
+                        onChange={(e) => {
+                          setPdfRemarkMode(e.target.value as "auto" | "show" | "hide");
+                          setPdfRemarkOverrides({});
+                        }}
+                        className="border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="auto">備考列：自動（入力がある競技のみ表示）</option>
+                        <option value="show">備考列：すべての競技で表示</option>
+                        <option value="hide">備考列：すべての競技で非表示</option>
+                      </select>
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 mt-2 cursor-pointer text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={pdfShowRegNumbers}
+                        onChange={(e) => setPdfShowRegNumbers(e.target.checked)}
+                        className="accent-indigo-600 rounded"
+                      />
+                      <span>会員番号・登録番号の列を表示する</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. 競技選択（日程ごとの一括チェック＆エントリー数確認） */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-slate-700">
+                    3. 出力する競技の選択（選択中: <span className="text-indigo-700 text-sm">{pdfSelectedTabIds.length}</span> / {tabs.length} 競技）
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPdfSelectedTabIds(activeTabId ? [activeTabId] : [])}
+                      className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-lg text-xs font-semibold transition-colors"
+                    >
+                      現在の競技のみ
+                    </button>
+                    <div className="inline-flex items-center bg-white border border-emerald-300 rounded-lg overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectPdfByMinEntries(pdfMinEntriesFilter)}
+                        className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold transition-colors"
+                      >
+                        成立競技のみ選択
+                      </button>
+                      <select
+                        value={pdfMinEntriesFilter}
+                        onChange={(e) => handleSelectPdfByMinEntries(Number(e.target.value))}
+                        className="px-1.5 py-1 text-xs font-semibold text-emerald-900 bg-white border-l border-emerald-200 focus:outline-none"
+                        title="成立とみなす最小エントリー数"
+                      >
+                        <option value={1}>1件以上</option>
+                        <option value={2}>2件以上</option>
+                        <option value={3}>3件以上</option>
+                        <option value={5}>5件以上</option>
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPdfSelectedTabIds(tabs.map((t) => t.id))}
+                      className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-lg text-xs font-medium transition-colors"
+                    >
+                      全選択
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPdfSelectedTabIds([])}
+                      className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-500 rounded-lg text-xs font-medium transition-colors"
+                    >
+                      全解除
+                    </button>
+                  </div>
+                </div>
+
+                {/* 日付グループ別の競技チェックリスト */}
+                <div className="space-y-3 max-h-[44vh] overflow-y-auto pr-0.5">
+                  {pdfGroupedTabs.map((group) => {
+                    const groupIds = group.items.map((i) => i.tab.id);
+                    const selectedInGroup = groupIds.filter((id) => pdfSelectedTabIds.includes(id)).length;
+                    const allGroupSelected = groupIds.length > 0 && selectedInGroup === groupIds.length;
+                    const establishedInGroup = group.items
+                      .filter((i) => i.entryCount >= pdfMinEntriesFilter)
+                      .map((i) => i.tab.id);
+
+                    return (
+                      <div key={group.dateKey} className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+                        {/* 日付グループヘッダー */}
+                        <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={allGroupSelected}
+                              onChange={() => handleTogglePdfDateGroup(groupIds)}
+                              className="accent-indigo-600 w-4 h-4 rounded"
+                            />
+                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                              <Calendar size={13} className="text-indigo-600" />
+                              {group.label}
+                            </span>
+                            <span className="text-[11px] font-semibold text-slate-500">
+                              （{selectedInGroup} / {groupIds.length} 競技）
+                            </span>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPdfSelectedTabIds((prev) => {
+                                const withoutGroup = prev.filter((id) => !groupIds.includes(id));
+                                return Array.from(new Set([...withoutGroup, ...establishedInGroup]));
+                              });
+                            }}
+                            className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 bg-white border border-emerald-200 hover:bg-emerald-50 px-2 py-0.5 rounded transition-colors"
+                          >
+                            この日の{pdfMinEntriesFilter}件以上のみチェック
+                          </button>
+                        </div>
+
+                        {/* 各競技の行 */}
+                        <div className="divide-y divide-slate-100">
+                          {group.items.map(({ tab, entryCount, hasRemarkData }) => {
+                            const isChecked = pdfSelectedTabIds.includes(tab.id);
+                            const remarkShown = shouldShowRemarkForTab(tab, hasRemarkData);
+                            const hasOverride = pdfRemarkOverrides[tab.id] !== undefined;
+                            const cleanTitle = getCleanCompetitionTitle(tab);
+
+                            const countBadgeStyle =
+                              entryCount === 0
+                                ? "bg-rose-50 text-rose-700 border-rose-200"
+                                : entryCount <= 2
+                                ? "bg-amber-50 text-amber-800 border-amber-200"
+                                : "bg-emerald-50 text-emerald-800 border-emerald-200";
+
+                            return (
+                              <div
+                                key={tab.id}
+                                className={`px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
+                                  isChecked ? "bg-indigo-50/30" : "bg-white opacity-70 hover:opacity-100"
+                                }`}
+                              >
+                                <label className="flex items-center gap-2.5 cursor-pointer min-w-0 flex-1">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => handleTogglePdfTab(tab.id)}
+                                    className="accent-indigo-600 w-4 h-4 rounded shrink-0"
+                                  />
+                                  <span className="px-1.5 py-0.5 bg-slate-800 text-white text-[11px] font-bold rounded shrink-0">
+                                    {tab.name}
+                                  </span>
+                                  <span className="font-semibold text-slate-800 truncate">
+                                    {cleanTitle}
+                                  </span>
+                                </label>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {/* エントリー数バッジ（不成立確認用） */}
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full border text-[11px] font-bold ${countBadgeStyle}`}
+                                    title={entryCount === 0 ? "エントリー0件（不成立・未入力）" : `エントリー ${entryCount} 件`}
+                                  >
+                                    {entryCount === 0 ? "0 件 (未登録)" : `${entryCount} 件`}
+                                  </span>
+
+                                  {/* 競技開始時刻のインライン入力 */}
+                                  <input
+                                    type="text"
+                                    placeholder="開始時刻 (任意)"
+                                    value={tab.startTime || ""}
+                                    onChange={(e) => updateTabMetaById(tab.id, { startTime: e.target.value })}
+                                    className="w-28 border border-slate-200 rounded px-2 py-0.5 text-[11px] bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                    title="PDFの競技日時に印字される開始時刻（例: 9:00 / 13:30開始）"
+                                  />
+
+                                  {/* 競技ごとの備考列ON/OFF切り替え */}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleRemarkOverride(tab, hasRemarkData)}
+                                    className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors ${
+                                      remarkShown
+                                        ? "bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100"
+                                        : "bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200"
+                                    }`}
+                                    title="クリックでこの競技の備考列の表示/非表示を個別に切り替えます"
+                                  >
+                                    備考: {remarkShown ? "表示" : "なし"}
+                                    {hasOverride ? " *" : ""}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <span className="text-[11px] text-slate-500">
+                💡 プレビュー画面の送信先で「PDFに保存」を選ぶとPDFファイルとしてダウンロードできます。
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setIsPdfModalOpen(false)}
+                  className="px-4 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors"
+                >
+                  閉じる
+                </button>
+                <button
+                  onClick={handleExecutePdfPrint}
+                  disabled={pdfSelectedTabIds.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition-colors shadow-sm"
+                >
+                  <Printer size={14} />
+                  <span>PDF出力プレビューを開く ({pdfSelectedTabIds.length}競技)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 共有URL＆QRコード表示モーダル */}
       {isShareModalOpen && (
         <div className="fixed inset-0 z-[180] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
@@ -1927,7 +2746,6 @@ export default function EditorPage() {
                 </p>
               </div>
 
-              {/* QRコード描画ボックス */}
               <div className="flex justify-center">
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
                   {shareUrl && (
@@ -1942,7 +2760,6 @@ export default function EditorPage() {
                 </div>
               </div>
 
-              {/* 開くタブの指定オプション */}
               <label className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-3 py-2 cursor-pointer hover:bg-slate-50 transition-colors">
                 <input
                   type="checkbox"
@@ -1958,7 +2775,6 @@ export default function EditorPage() {
                 </span>
               </label>
 
-              {/* 共有URLテキスト＆コピーボタン */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-500 mb-1">
                   閲覧専用URL
@@ -2041,7 +2857,6 @@ export default function EditorPage() {
                 />
               </div>
 
-              {/* 反映モード選択 */}
               <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
                 <div className="text-xs font-bold text-slate-700">2. 反映方法の選択</div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
@@ -2091,7 +2906,6 @@ export default function EditorPage() {
                 </div>
               </div>
 
-              {/* プレビュー表示 */}
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                   <span className="text-xs font-bold text-slate-700">
